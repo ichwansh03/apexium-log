@@ -1,21 +1,23 @@
 package com.observability.sfdc.service.impl
 
 import com.observability.sfdc.domain.ApexClass
+import com.observability.sfdc.domain.ApexPage
 import com.observability.sfdc.domain.ApexTrigger
 import com.observability.sfdc.domain.DebugLevel
-import com.observability.sfdc.domain.MetadataHistory
 import com.observability.sfdc.domain.Report
 import com.observability.sfdc.dto.*
 import com.observability.sfdc.exception.ResourceNotFoundException
 import com.observability.sfdc.exception.ValidationException
 import com.observability.sfdc.repository.ApexClassRepository
+import com.observability.sfdc.repository.ApexPageRepository
 import com.observability.sfdc.repository.ApexTriggerRepository
 import com.observability.sfdc.repository.DebugLevelRepository
-import com.observability.sfdc.repository.MetadataHistoryRepository
 import com.observability.sfdc.repository.ReportRepository
 import com.observability.sfdc.service.ApexClassMetadataService
+import com.observability.sfdc.service.ApexPageMetadataService
 import com.observability.sfdc.service.ApexTriggerMetadataService
 import com.observability.sfdc.service.DebugLevelMetadataService
+import com.observability.sfdc.service.MetadataCaptureService
 import com.observability.sfdc.service.MetadataDetailService
 import com.observability.sfdc.service.impl.OrgContextService
 import com.observability.sfdc.service.ReportMetadataService
@@ -39,14 +41,14 @@ class SalesforceMetadataService(
     authService: SalesforceAuthService,
     private val classRepository: ApexClassRepository,
     private val triggerRepository: ApexTriggerRepository,
+    private val apexPageRepository: ApexPageRepository,
     private val debugLevelRepository: DebugLevelRepository,
-    private val metadataHistoryRepository: MetadataHistoryRepository,
+    private val metadataRevisionStore: MetadataRevisionStore,
     private val reportRepository: ReportRepository,
     private val reportToSoqlConverter: ReportToSoqlConverter,
-    private val minioService: MinioService,
     private val orgContextService: OrgContextService,
     @Value($$"${salesforce.api-version}") apiVersion: String
-    ) : SalesforceBaseService(authService, apiVersion), ApexClassMetadataService, ApexTriggerMetadataService, DebugLevelMetadataService, ReportMetadataService, MetadataDetailService {
+    ) : SalesforceBaseService(authService, apiVersion), ApexClassMetadataService, ApexTriggerMetadataService, ApexPageMetadataService, DebugLevelMetadataService, ReportMetadataService, MetadataDetailService, MetadataCaptureService {
 
     private val salesforceIdPattern = Regex("^[a-zA-Z0-9]{15}(?:[a-zA-Z0-9]{3})?$")
     private val sfdcDateFormatter = DateTimeFormatter.ISO_OFFSET_DATE_TIME
@@ -73,11 +75,47 @@ class SalesforceMetadataService(
         return "WHERE Status = 'Active' "
     }
 
+    private data class MetadataTypeDescriptor(
+        val entityType: String,
+        val objectName: String,
+        val bodyColumn: String,
+        val baseWhereClause: String,
+        val extraSelect: String
+    )
+
+    private fun metadataDescriptors(): List<MetadataTypeDescriptor> = listOf(
+        MetadataTypeDescriptor(
+            entityType = "ApexClass",
+            objectName = "ApexClass",
+            bodyColumn = "Body",
+            baseWhereClause = buildClassWhereClause(),
+            extraSelect = ", Status, LengthWithoutComments, CreatedDate, CreatedBy.Name"
+        ),
+        MetadataTypeDescriptor(
+            entityType = "ApexTrigger",
+            objectName = "ApexTrigger",
+            bodyColumn = "Body",
+            baseWhereClause = buildTriggerWhereClause(),
+            extraSelect = ", Status, TableEnumOrId, UsageBeforeInsert, UsageBeforeUpdate, UsageBeforeDelete, " +
+                "UsageAfterInsert, UsageAfterUpdate, UsageAfterDelete, UsageAfterUndelete, CreatedDate, CreatedBy.Name"
+        ),
+        MetadataTypeDescriptor(
+            entityType = "ApexPage",
+            objectName = "ApexPage",
+            bodyColumn = "Markup",
+            baseWhereClause = "",
+            extraSelect = ", CreatedDate, CreatedBy.Name"
+        )
+    )
+
     override fun countApexClassesFromSalesforce(): Int =
         countSalesforceRecords("ApexClass", buildClassWhereClause())
 
     override fun countApexTriggersFromSalesforce(): Int =
         countSalesforceRecords("ApexTrigger", buildTriggerWhereClause())
+
+    override fun countApexPagesFromSalesforce(): Int =
+        countSalesforceRecords("ApexPage", "")
 
     private fun countSalesforceRecords(objectType: String, whereClause: String): Int {
         val query = "SELECT COUNT() FROM $objectType $whereClause"
@@ -155,6 +193,25 @@ class SalesforceMetadataService(
     )
     override fun getAllApexTriggers(name: String?, limit: Int, offset: Int): List<ApexTriggerDto> = fetchApexTriggersFromSalesforce(name, limit, offset)
 
+    override fun fetchApexPagesFromSalesforce(name: String?, limit: Int, offset: Int): List<ApexPageDto> {
+        var query = "SELECT Id, Name, ApiVersion, LastModifiedDate, LastModifiedBy.Name, CreatedDate, CreatedBy.Name, Markup FROM ApexPage"
+        if (!name.isNullOrBlank()) {
+            val escapedName = name.replace("'", "\\'")
+            query += " WHERE Name LIKE '%$escapedName%'"
+        }
+        query += " ORDER BY Name ASC LIMIT $limit OFFSET $offset"
+
+        return querySalesforce("querying ApexPages", query, object : ParameterizedTypeReference<SalesforceQueryResult<ApexPageDto>>() {})
+    }
+
+    @Cacheable(
+        value = ["sf_metadata"],
+        key = "@orgContextService.getActiveOrgId() + ':apex_pages:' + (#name ?: 'all') + ':' + #limit + ':' + #offset",
+        unless = "#result == null"
+    )
+    override fun getAllApexPages(name: String?, limit: Int, offset: Int): List<ApexPageDto> =
+        fetchApexPagesFromSalesforce(name, limit, offset)
+
     @Cacheable(
         value = ["sf_metadata"],
         key = "@orgContextService.getActiveOrgId() + ':reports:' + (#name ?: 'all') + ':' + #limit + ':' + #offset",
@@ -230,6 +287,19 @@ class SalesforceMetadataService(
         return if (name.isNullOrBlank()) triggerRepository.findAllByOrgId(orgId, pageable) else triggerRepository.findByOrgIdAndNameContainingIgnoreCaseOrSobjectContainingIgnoreCase(orgId, name, pageable)
     }
 
+    override fun searchApexPages(name: String?, limit: Int, offset: Int): List<ApexPage> {
+        val pageable = PageRequest.of(offset / limit, limit, Sort.by("name").ascending())
+        val orgId = currentOrgId()
+        if (!name.isNullOrBlank()) {
+            val dtos = fetchApexPagesFromSalesforce(name, 200, 0)
+            syncApexPagesToDatabase(dtos)
+        } else if (apexPageRepository.countByOrgId(orgId) == 0L) {
+            val dtos = fetchApexPagesFromSalesforce(null, 200, 0)
+            syncApexPagesToDatabase(dtos)
+        }
+        return if (name.isNullOrBlank()) apexPageRepository.findAllByOrgId(orgId, pageable) else apexPageRepository.findByOrgIdAndNameContainingIgnoreCase(orgId, name, pageable)
+    }
+
     override fun searchDebugLevels(name: String?, limit: Int, offset: Int): List<DebugLevel> {
         val pageable = PageRequest.of(offset / limit, limit, Sort.by("developerName").ascending())
         val orgId = currentOrgId()
@@ -298,8 +368,18 @@ class SalesforceMetadataService(
     override fun syncClassesToDatabase(dtos: List<ApexClassDto>) {
         val orgId = currentOrgId()
         dtos.distinctBy { it.id }.forEach { dto ->
+            syncMetadataBody(
+                entityType = "ApexClass",
+                sfdcId = dto.id,
+                apiName = dto.name,
+                orgId = orgId,
+                body = dto.body,
+                apiVersion = dto.apiVersion,
+                lastModifiedDate = dto.lastModifiedDate,
+                lastModifiedByName = dto.lastModifiedBy?.name,
+                source = "sync"
+            )
             val entity = classRepository.findByOrgIdAndSfdcId(orgId, dto.id).orElse(ApexClass(orgId = orgId, sfdcId = dto.id, name = dto.name, apiVersion = dto.apiVersion, status = dto.status, lengthWithoutComments = dto.lengthWithoutComments, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, numLinesCovered = dto.coverage?.numLinesCovered, numLinesUncovered = dto.coverage?.numLinesUncovered))
-            syncMetadataBody("ApexClass", dto.id, orgId, dto.body, dto.lastModifiedDate, dto.lastModifiedBy?.name)
             classRepository.save(entity.copy(name = dto.name, apiVersion = dto.apiVersion, status = dto.status, lengthWithoutComments = dto.lengthWithoutComments, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, numLinesCovered = dto.coverage?.numLinesCovered, numLinesUncovered = dto.coverage?.numLinesUncovered))
         }
     }
@@ -307,9 +387,58 @@ class SalesforceMetadataService(
     override fun syncTriggersToDatabase(dtos: List<ApexTriggerDto>) {
         val orgId = currentOrgId()
         dtos.distinctBy { it.id }.forEach { dto ->
+            syncMetadataBody(
+                entityType = "ApexTrigger",
+                sfdcId = dto.id,
+                apiName = dto.name,
+                orgId = orgId,
+                body = dto.body,
+                apiVersion = dto.apiVersion,
+                lastModifiedDate = dto.lastModifiedDate,
+                lastModifiedByName = dto.lastModifiedBy?.name,
+                source = "sync"
+            )
             val entity = triggerRepository.findByOrgIdAndSfdcId(orgId, dto.id).orElse(ApexTrigger(orgId = orgId, sfdcId = dto.id, name = dto.name, sobject = dto.tableEnumOrId, apiVersion = dto.apiVersion, status = dto.status, usageBeforeInsert = dto.usageBeforeInsert, usageBeforeUpdate = dto.usageBeforeUpdate, usageBeforeDelete = dto.usageBeforeDelete, usageAfterInsert = dto.usageAfterInsert, usageAfterUpdate = dto.usageAfterUpdate, usageAfterDelete = dto.usageAfterDelete, usageAfterUndelete = dto.usageAfterUndelete, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, numLinesCovered = dto.coverage?.numLinesCovered, numLinesUncovered = dto.coverage?.numLinesUncovered))
-            syncMetadataBody("ApexTrigger", dto.id, orgId, dto.body, dto.lastModifiedDate, dto.lastModifiedBy?.name)
             triggerRepository.save(entity.copy(name = dto.name, sobject = dto.tableEnumOrId, apiVersion = dto.apiVersion, status = dto.status, usageBeforeInsert = dto.usageBeforeInsert, usageBeforeUpdate = dto.usageBeforeUpdate, usageBeforeDelete = dto.usageBeforeDelete, usageAfterInsert = dto.usageAfterInsert, usageAfterUpdate = dto.usageAfterUpdate, usageAfterDelete = dto.usageAfterDelete, usageAfterUndelete = dto.usageAfterUndelete, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, numLinesCovered = dto.coverage?.numLinesCovered, numLinesUncovered = dto.coverage?.numLinesUncovered))
+        }
+    }
+
+    override fun syncApexPagesToDatabase(dtos: List<ApexPageDto>) {
+        val orgId = currentOrgId()
+        dtos.distinctBy { it.id }.forEach { dto ->
+            syncMetadataBody(
+                entityType = "ApexPage",
+                sfdcId = dto.id,
+                apiName = dto.name,
+                orgId = orgId,
+                body = dto.markup,
+                apiVersion = dto.apiVersion,
+                lastModifiedDate = dto.lastModifiedDate,
+                lastModifiedByName = dto.lastModifiedBy?.name,
+                source = "sync"
+            )
+            val entity = apexPageRepository.findByOrgIdAndSfdcId(orgId, dto.id).orElse(
+                ApexPage(
+                    orgId = orgId,
+                    sfdcId = dto.id,
+                    name = dto.name,
+                    apiVersion = dto.apiVersion,
+                    lastModifiedDate = dto.lastModifiedDate,
+                    lastModifiedByName = dto.lastModifiedBy?.name,
+                    createdDate = dto.createdDate,
+                    createdByName = dto.createdBy?.name
+                )
+            )
+            apexPageRepository.save(
+                entity.copy(
+                    name = dto.name,
+                    apiVersion = dto.apiVersion,
+                    lastModifiedDate = dto.lastModifiedDate,
+                    lastModifiedByName = dto.lastModifiedBy?.name,
+                    createdDate = dto.createdDate,
+                    createdByName = dto.createdBy?.name
+                )
+            )
         }
     }
 
@@ -321,18 +450,235 @@ class SalesforceMetadataService(
         }
     }
 
-    private fun syncMetadataBody(entityType: String, sfdcId: String, orgId: String, body: String?, lastModifiedDate: String?, lastModifiedByName: String?) {
-        if (body == null) return
-        val oldBody = minioService.downloadMetadataBody(entityType, sfdcId)
-        if (oldBody != null && oldBody != body) {
-            val history = metadataHistoryRepository.save(MetadataHistory(
-                orgId = orgId, sfdcId = sfdcId, entityType = entityType,
-                changedAt = parseSfdcDate(lastModifiedDate),
-                changedByName = lastModifiedByName
-            ))
-            minioService.uploadMetadataHistoryBody(entityType, sfdcId, history.id!!, oldBody)
+    // --- Incremental metadata capture ---
+
+    override fun captureIncrementalChanges(batchSize: Int): Map<String, Int> {
+        val orgId = currentOrgId()
+        val results = mutableMapOf<String, Int>()
+        metadataDescriptors().forEach { descriptor ->
+            results[descriptor.entityType] = try {
+                captureType(orgId, descriptor, batchSize)
+            } catch (e: Exception) {
+                logger.error("Failed to capture ${descriptor.entityType} changes: ${e.message}", e)
+                -1
+            }
         }
-        minioService.uploadMetadataBody(entityType, sfdcId, body)
+        return results
+    }
+
+    private fun captureType(orgId: String, descriptor: MetadataTypeDescriptor, batchSize: Int): Int {
+        val existingWatermark = metadataRevisionStore.getWatermark(orgId, descriptor.entityType)
+        val source = if (existingWatermark == null) "baseline" else "poll"
+        val since = existingWatermark?.minusSeconds(WATERMARK_OVERLAP_SECONDS)
+        var offset = 0
+        var processed = 0
+        var changed = 0
+        var maxStamp: Instant? = null
+
+        while (true) {
+            val records = fetchMetadataChanges(descriptor, since, batchSize, offset)
+            if (records.isEmpty()) break
+
+            val coverageMap = if (descriptor.entityType == "ApexClass" || descriptor.entityType == "ApexTrigger") {
+                fetchCoverageForMetadata(records.map { it.id })
+            } else {
+                emptyMap()
+            }
+
+            records.forEach { record ->
+                processed++
+                val content = record.content()
+                if (content != null) {
+                    val revision = metadataRevisionStore.recordSnapshot(
+                        orgId = orgId,
+                        entityType = descriptor.entityType,
+                        sfdcId = record.id,
+                        apiName = record.name,
+                        body = content,
+                        apiVersion = record.apiVersion,
+                        changedAt = parseSfdcDate(record.lastModifiedDate ?: record.systemModstamp),
+                        changedByName = record.lastModifiedBy?.name,
+                        source = source
+                    )
+                    if (revision != null) changed++
+                }
+                val stamp = parseSfdcDate(record.systemModstamp ?: record.lastModifiedDate)
+                if (stamp != null && (maxStamp == null || stamp.isAfter(maxStamp))) {
+                    maxStamp = stamp
+                }
+                upsertListingEntity(orgId, descriptor.entityType, record, coverageMap[record.id])
+            }
+
+            if (records.size < batchSize) break
+            offset += batchSize
+        }
+
+        val newWatermark = maxStamp ?: existingWatermark ?: Instant.now()
+        if (existingWatermark == null || newWatermark.isAfter(existingWatermark)) {
+            metadataRevisionStore.saveWatermark(orgId, descriptor.entityType, newWatermark)
+        }
+        logger.info("Captured ${descriptor.entityType} changes for org $orgId: processed=$processed, changed=$changed, source=$source")
+        return changed
+    }
+
+    private fun fetchMetadataChanges(
+        descriptor: MetadataTypeDescriptor,
+        since: Instant?,
+        limit: Int,
+        offset: Int
+    ): List<MetadataChangeDto> {
+        val fields = "Id, Name, ApiVersion, LastModifiedDate, LastModifiedBy.Name, SystemModstamp" +
+            descriptor.extraSelect + ", ${descriptor.bodyColumn}"
+        val whereClause = whereClauseWithWatermark(descriptor.baseWhereClause, since)
+        val query = "SELECT $fields FROM ${descriptor.objectName} $whereClause ORDER BY SystemModstamp ASC LIMIT $limit OFFSET $offset"
+        return querySalesforceStrict(
+            "querying ${descriptor.objectName} changes",
+            query,
+            object : ParameterizedTypeReference<SalesforceQueryResult<MetadataChangeDto>>() {}
+        )
+    }
+
+    private fun whereClauseWithWatermark(baseWhereClause: String, since: Instant?): String {
+        val conditions = mutableListOf<String>()
+        val base = baseWhereClause.trim().removePrefix("WHERE").trim()
+        if (base.isNotEmpty()) conditions.add(base)
+        if (since != null) {
+            conditions.add("SystemModstamp > ${DateTimeFormatter.ISO_INSTANT.format(since)}")
+        }
+        return if (conditions.isEmpty()) "" else "WHERE ${conditions.joinToString(" AND ")}"
+    }
+
+    private fun upsertListingEntity(orgId: String, entityType: String, record: MetadataChangeDto, coverage: ApexCodeCoverageDto?) {
+        when (entityType) {
+            "ApexClass" -> {
+                val existing = classRepository.findByOrgIdAndSfdcId(orgId, record.id).orElse(null)
+                val entity = existing ?: ApexClass(
+                    orgId = orgId,
+                    sfdcId = record.id,
+                    name = record.name,
+                    apiVersion = record.apiVersion,
+                    status = record.status,
+                    lengthWithoutComments = record.lengthWithoutComments,
+                    lastModifiedDate = record.lastModifiedDate,
+                    lastModifiedByName = record.lastModifiedBy?.name,
+                    createdDate = record.createdDate,
+                    createdByName = record.createdBy?.name,
+                    numLinesCovered = coverage?.numLinesCovered,
+                    numLinesUncovered = coverage?.numLinesUncovered
+                )
+                classRepository.save(
+                    entity.copy(
+                        name = record.name,
+                        apiVersion = record.apiVersion,
+                        status = record.status,
+                        lengthWithoutComments = record.lengthWithoutComments ?: entity.lengthWithoutComments,
+                        lastModifiedDate = record.lastModifiedDate,
+                        lastModifiedByName = record.lastModifiedBy?.name,
+                        createdDate = record.createdDate ?: entity.createdDate,
+                        createdByName = record.createdBy?.name ?: entity.createdByName,
+                        numLinesCovered = coverage?.numLinesCovered ?: entity.numLinesCovered,
+                        numLinesUncovered = coverage?.numLinesUncovered ?: entity.numLinesUncovered
+                    )
+                )
+            }
+            "ApexTrigger" -> {
+                val existing = triggerRepository.findByOrgIdAndSfdcId(orgId, record.id).orElse(null)
+                val entity = existing ?: ApexTrigger(
+                    orgId = orgId,
+                    sfdcId = record.id,
+                    name = record.name,
+                    sobject = record.tableEnumOrId,
+                    apiVersion = record.apiVersion,
+                    status = record.status,
+                    usageBeforeInsert = record.usageBeforeInsert,
+                    usageBeforeUpdate = record.usageBeforeUpdate,
+                    usageBeforeDelete = record.usageBeforeDelete,
+                    usageAfterInsert = record.usageAfterInsert,
+                    usageAfterUpdate = record.usageAfterUpdate,
+                    usageAfterDelete = record.usageAfterDelete,
+                    usageAfterUndelete = record.usageAfterUndelete,
+                    lastModifiedDate = record.lastModifiedDate,
+                    lastModifiedByName = record.lastModifiedBy?.name,
+                    createdDate = record.createdDate,
+                    createdByName = record.createdBy?.name,
+                    numLinesCovered = coverage?.numLinesCovered,
+                    numLinesUncovered = coverage?.numLinesUncovered
+                )
+                triggerRepository.save(
+                    entity.copy(
+                        name = record.name,
+                        sobject = record.tableEnumOrId ?: entity.sobject,
+                        apiVersion = record.apiVersion,
+                        status = record.status,
+                        usageBeforeInsert = record.usageBeforeInsert ?: entity.usageBeforeInsert,
+                        usageBeforeUpdate = record.usageBeforeUpdate ?: entity.usageBeforeUpdate,
+                        usageBeforeDelete = record.usageBeforeDelete ?: entity.usageBeforeDelete,
+                        usageAfterInsert = record.usageAfterInsert ?: entity.usageAfterInsert,
+                        usageAfterUpdate = record.usageAfterUpdate ?: entity.usageAfterUpdate,
+                        usageAfterDelete = record.usageAfterDelete ?: entity.usageAfterDelete,
+                        usageAfterUndelete = record.usageAfterUndelete ?: entity.usageAfterUndelete,
+                        lastModifiedDate = record.lastModifiedDate,
+                        lastModifiedByName = record.lastModifiedBy?.name,
+                        createdDate = record.createdDate ?: entity.createdDate,
+                        createdByName = record.createdBy?.name ?: entity.createdByName,
+                        numLinesCovered = coverage?.numLinesCovered ?: entity.numLinesCovered,
+                        numLinesUncovered = coverage?.numLinesUncovered ?: entity.numLinesUncovered
+                    )
+                )
+            }
+            "ApexPage" -> {
+                val existing = apexPageRepository.findByOrgIdAndSfdcId(orgId, record.id).orElse(null)
+                val entity = existing ?: ApexPage(
+                    orgId = orgId,
+                    sfdcId = record.id,
+                    name = record.name,
+                    apiVersion = record.apiVersion,
+                    lastModifiedDate = record.lastModifiedDate,
+                    lastModifiedByName = record.lastModifiedBy?.name,
+                    createdDate = record.createdDate,
+                    createdByName = record.createdBy?.name
+                )
+                apexPageRepository.save(
+                    entity.copy(
+                        name = record.name,
+                        apiVersion = record.apiVersion,
+                        lastModifiedDate = record.lastModifiedDate,
+                        lastModifiedByName = record.lastModifiedBy?.name,
+                        createdDate = record.createdDate ?: entity.createdDate,
+                        createdByName = record.createdBy?.name ?: entity.createdByName
+                    )
+                )
+            }
+        }
+    }
+
+    private fun syncMetadataBody(
+        entityType: String,
+        sfdcId: String,
+        apiName: String?,
+        orgId: String,
+        body: String?,
+        apiVersion: Double?,
+        lastModifiedDate: String?,
+        lastModifiedByName: String?,
+        source: String
+    ) {
+        if (body == null) return
+        metadataRevisionStore.recordSnapshot(
+            orgId = orgId,
+            entityType = entityType,
+            sfdcId = sfdcId,
+            apiName = apiName,
+            body = body,
+            apiVersion = apiVersion,
+            changedAt = parseSfdcDate(lastModifiedDate),
+            changedByName = lastModifiedByName,
+            source = source
+        )
+    }
+
+    private companion object {
+        const val WATERMARK_OVERLAP_SECONDS = 5L
     }
 
     private fun mapTriggerEvents(dto: ApexTriggerDto) = listOfNotNull(if (dto.usageBeforeInsert == true) "Before Insert" else null, if (dto.usageBeforeUpdate == true) "Before Update" else null, if (dto.usageBeforeDelete == true) "Before Delete" else null, if (dto.usageAfterInsert == true) "After Insert" else null, if (dto.usageAfterUpdate == true) "After Update" else null, if (dto.usageAfterDelete == true) "After Delete" else null, if (dto.usageAfterUndelete == true) "After Undelete" else null)

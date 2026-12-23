@@ -6,7 +6,11 @@ data class MetadataHistoryDto(
     val id: Long?,
     val sfdcId: String,
     val entityType: String,
+    val revisionNo: Int,
+    val contentHash: String,
     val changedAt: Instant?,
     val changedByName: String?,
-    val createdAt: Instant
+    val createdAt: Instant,
+    val source: String,
+    val apiVersion: Double?
 )
