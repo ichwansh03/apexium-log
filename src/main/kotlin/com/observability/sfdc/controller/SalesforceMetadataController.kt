@@ -4,6 +4,7 @@ import com.observability.sfdc.domain.ApexClass
 import com.observability.sfdc.domain.ApexTrigger
 import com.observability.sfdc.domain.Report
 import com.observability.sfdc.dto.ApexClassDto
+import com.observability.sfdc.dto.ApexPageDto
 import com.observability.sfdc.dto.ApexTriggerDto
 import com.observability.sfdc.dto.DebugLevelDto
 import com.observability.sfdc.dto.MetadataDetailDto
@@ -13,6 +14,7 @@ import com.observability.sfdc.dto.ReportDescribeDto
 import com.observability.sfdc.dto.ReportDto
 import com.observability.sfdc.dto.ReportSoqlDto
 import com.observability.sfdc.service.ApexClassMetadataService
+import com.observability.sfdc.service.ApexPageMetadataService
 import com.observability.sfdc.service.ApexTriggerMetadataService
 import com.observability.sfdc.service.DebugLevelMetadataService
 import com.observability.sfdc.service.MetadataDetailService
@@ -30,6 +32,7 @@ import org.springframework.web.bind.annotation.*
 class SalesforceMetadataController(
     private val apexClassMetadataService: ApexClassMetadataService,
     private val apexTriggerMetadataService: ApexTriggerMetadataService,
+    private val apexPageMetadataService: ApexPageMetadataService,
     private val debugLevelMetadataService: DebugLevelMetadataService,
     private val reportMetadataService: ReportMetadataService,
     private val metadataDetailService: MetadataDetailService,
@@ -55,13 +58,25 @@ class SalesforceMetadataController(
     }
 
     @GetMapping("/history/{type}/{id}/diff")
-    @Operation(summary = "Get Metadata Diff", description = "Returns a diff between the current body and a specific historical snapshot.")
+    @Operation(summary = "Get Metadata Diff", description = "Returns a diff between two revisions. Defaults to previous revision vs current revision.")
     fun getMetadataDiff(
         @PathVariable type: String,
         @PathVariable id: String,
-        @RequestParam historyId: Long
+        @RequestParam(required = false) historyId: Long?,
+        @RequestParam(required = false) fromRevision: Long?,
+        @RequestParam(required = false) toRevision: Long?
     ): MetadataDiffDto {
-        return metadataHistoryService.getDiff(type, id, historyId)
+        val diff = when {
+            fromRevision != null && toRevision != null ->
+                metadataHistoryService.getDiffBetweenRevisions(type, id, fromRevision, toRevision)
+            fromRevision != null ->
+                metadataHistoryService.getDiff(type, id, fromRevision)
+            historyId != null ->
+                metadataHistoryService.getDiff(type, id, historyId)
+            else ->
+                metadataHistoryService.getDefaultDiff(type, id)
+        }
+        return diff
             ?: throw com.observability.sfdc.exception.ResourceNotFoundException("Diff not available", "MetadataDiff", "$type/$id")
     }
 
@@ -126,6 +141,27 @@ class SalesforceMetadataController(
     ): List<ApexTrigger> {
         val offset = page * size
         return apexTriggerMetadataService.searchTriggers(name, size, offset)
+    }
+
+    @GetMapping("/visualforce")
+    @Operation(summary = "Get Apex Pages from Salesforce", description = "Retrieves Visualforce pages directly from Salesforce.")
+    fun getApexPages(
+        @RequestParam(defaultValue = "10") size: Int,
+        @RequestParam(defaultValue = "0") page: Int
+    ): List<ApexPageDto> {
+        val offset = page * size
+        return apexPageMetadataService.getAllApexPages(limit = size, offset = offset)
+    }
+
+    @GetMapping("/visualforce/db")
+    @Operation(summary = "Search Apex Pages in Database", description = "Searches for Visualforce pages stored in the local database.")
+    fun searchApexPages(
+        @RequestParam(required = false) name: String?,
+        @RequestParam(defaultValue = "10") size: Int,
+        @RequestParam(defaultValue = "0") page: Int
+    ): List<com.observability.sfdc.domain.ApexPage> {
+        val offset = page * size
+        return apexPageMetadataService.searchApexPages(name, size, offset)
     }
 
     @GetMapping("/reports")

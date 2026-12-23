@@ -1,5 +1,6 @@
 package com.observability.sfdc.service.impl
 
+import com.observability.sfdc.exception.MinioServiceException
 import io.minio.*
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Value
@@ -117,73 +118,60 @@ class MinioService(
         }
     }
 
-    // --- Metadata body methods ---
+    // --- Metadata revision blob methods ---
 
-    fun uploadMetadataBody(entityType: String, sfdcId: String, body: String) {
+    private fun metadataBlobKey(orgId: String, entityType: String, sfdcId: String, contentHash: String): String =
+        "metadata/$orgId/$entityType/$sfdcId/$contentHash.gz"
+
+    fun uploadMetadataBlob(orgId: String, entityType: String, sfdcId: String, contentHash: String, body: String) {
         try {
             val compressedData = compress(body)
             val inputStream = ByteArrayInputStream(compressedData)
             minioClient.putObject(
                 PutObjectArgs.builder()
                     .bucket(bucketName)
-                    .`object`("metadata/$entityType/$sfdcId/current.gz")
+                    .`object`(metadataBlobKey(orgId, entityType, sfdcId, contentHash))
                     .stream(inputStream, compressedData.size.toLong(), -1)
                     .contentType("application/gzip")
                     .build()
             )
-            logger.info("Uploaded metadata body $entityType/$sfdcId to MinIO")
+            logger.info("Uploaded metadata blob $entityType/$sfdcId/$contentHash for org $orgId")
         } catch (e: Exception) {
-            logger.error("Failed to upload metadata body $entityType/$sfdcId to MinIO: ${e.message}")
+            logger.error("Failed to upload metadata blob $entityType/$sfdcId/$contentHash for org $orgId: ${e.message}")
+            throw MinioServiceException(
+                "Failed to upload metadata blob for $entityType/$sfdcId",
+                "uploadMetadataBlob",
+                e
+            )
         }
     }
 
-    fun uploadMetadataHistoryBody(entityType: String, sfdcId: String, historyId: Long, body: String) {
+    fun downloadMetadataBlob(orgId: String, entityType: String, sfdcId: String, contentHash: String): String? {
+        return try {
+            val stream = minioClient.getObject(
+                GetObjectArgs.builder()
+                    .bucket(bucketName)
+                    .`object`(metadataBlobKey(orgId, entityType, sfdcId, contentHash))
+                    .build()
+            )
+            val compressedData = stream.use { it.readAllBytes() }
+            decompress(compressedData)
+        } catch (e: Exception) {
+            logger.debug("Metadata blob $entityType/$sfdcId/$contentHash for org $orgId not found in MinIO: ${e.message}")
+            null
+        }
+    }
+
+    fun deleteMetadataBlob(orgId: String, entityType: String, sfdcId: String, contentHash: String) {
         try {
-            val compressedData = compress(body)
-            val inputStream = ByteArrayInputStream(compressedData)
-            minioClient.putObject(
-                PutObjectArgs.builder()
+            minioClient.removeObject(
+                RemoveObjectArgs.builder()
                     .bucket(bucketName)
-                    .`object`("metadata/$entityType/$sfdcId/$historyId.gz")
-                    .stream(inputStream, compressedData.size.toLong(), -1)
-                    .contentType("application/gzip")
+                    .`object`(metadataBlobKey(orgId, entityType, sfdcId, contentHash))
                     .build()
             )
-            logger.info("Uploaded metadata history body $entityType/$sfdcId/$historyId to MinIO")
         } catch (e: Exception) {
-            logger.error("Failed to upload metadata history body $entityType/$sfdcId/$historyId to MinIO: ${e.message}")
-        }
-    }
-
-    fun downloadMetadataBody(entityType: String, sfdcId: String): String? {
-        return try {
-            val stream = minioClient.getObject(
-                GetObjectArgs.builder()
-                    .bucket(bucketName)
-                    .`object`("metadata/$entityType/$sfdcId/current.gz")
-                    .build()
-            )
-            val compressedData = stream.use { it.readAllBytes() }
-            decompress(compressedData)
-        } catch (e: Exception) {
-            logger.debug("Metadata body $entityType/$sfdcId not found in MinIO: ${e.message}")
-            null
-        }
-    }
-
-    fun downloadMetadataHistoryBody(entityType: String, sfdcId: String, historyId: Long): String? {
-        return try {
-            val stream = minioClient.getObject(
-                GetObjectArgs.builder()
-                    .bucket(bucketName)
-                    .`object`("metadata/$entityType/$sfdcId/$historyId.gz")
-                    .build()
-            )
-            val compressedData = stream.use { it.readAllBytes() }
-            decompress(compressedData)
-        } catch (e: Exception) {
-            logger.debug("Metadata history body $entityType/$sfdcId/$historyId not found in MinIO: ${e.message}")
-            null
+            logger.warn("Failed to delete metadata blob $entityType/$sfdcId/$contentHash for org $orgId: ${e.message}")
         }
     }
 

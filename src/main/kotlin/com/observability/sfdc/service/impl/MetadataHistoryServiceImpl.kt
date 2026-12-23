@@ -1,18 +1,17 @@
 package com.observability.sfdc.service.impl
 
+import com.observability.sfdc.domain.MetadataRevision
 import com.observability.sfdc.dto.MetadataDiffDto
 import com.observability.sfdc.dto.MetadataHistoryDto
 import com.observability.sfdc.exception.ResourceNotFoundException
-import com.observability.sfdc.repository.MetadataHistoryRepository
+import com.observability.sfdc.exception.ValidationException
 import com.observability.sfdc.service.MetadataHistoryService
-import com.observability.sfdc.service.impl.OrgContextService
 import org.slf4j.LoggerFactory
 import org.springframework.stereotype.Service
 
 @Service
 class MetadataHistoryServiceImpl(
-    private val historyRepository: MetadataHistoryRepository,
-    private val minioService: MinioService,
+    private val revisionStore: MetadataRevisionStore,
     private val orgContextService: OrgContextService
 ) : MetadataHistoryService {
 
@@ -21,44 +20,99 @@ class MetadataHistoryServiceImpl(
     override fun getHistory(entityType: String, sfdcId: String): List<MetadataHistoryDto> {
         validateEntityType(entityType)
         val orgId = orgContextService.getActiveOrgId()
-        return historyRepository.findByOrgIdAndSfdcIdAndEntityTypeOrderByCreatedAtDesc(orgId, sfdcId, entityType)
-            .map { entity ->
+        return revisionStore.getHistory(orgId, entityType, sfdcId)
+            .map { revision ->
                 MetadataHistoryDto(
-                    id = entity.id,
-                    sfdcId = entity.sfdcId,
-                    entityType = entity.entityType,
-                    changedAt = entity.changedAt,
-                    changedByName = entity.changedByName,
-                    createdAt = entity.createdAt
+                    id = revision.id,
+                    sfdcId = sfdcId,
+                    entityType = entityType,
+                    revisionNo = revision.revisionNo,
+                    contentHash = revision.contentHash,
+                    changedAt = revision.changedAt,
+                    changedByName = revision.changedByName,
+                    createdAt = revision.detectedAt,
+                    source = revision.source,
+                    apiVersion = revision.apiVersion
                 )
             }
     }
 
     override fun getDiff(entityType: String, sfdcId: String, historyId: Long): MetadataDiffDto? {
         validateEntityType(entityType)
-        val latestBody = minioService.downloadMetadataBody(entityType, sfdcId)
-            ?: throw ResourceNotFoundException("Current body not found in MinIO", "MetadataBody", sfdcId)
+        val orgId = orgContextService.getActiveOrgId()
+        val fromRevision = revisionStore.getRevision(orgId, entityType, sfdcId, historyId)
+            ?: throw ResourceNotFoundException("Revision not found", "MetadataRevision", "$sfdcId/$historyId")
+        val fromBody = revisionStore.getRevisionBody(orgId, entityType, sfdcId, historyId)
+            ?: throw ResourceNotFoundException("Revision body not found in MinIO", "MetadataRevision", "$sfdcId/$historyId")
+        val toRevision = revisionStore.getCurrentRevision(orgId, entityType, sfdcId)
+            ?: throw ResourceNotFoundException("Current revision not found", "MetadataRevision", sfdcId)
+        val toBody = revisionStore.getCurrentBody(orgId, entityType, sfdcId)
+            ?: throw ResourceNotFoundException("Current body not found in MinIO", "MetadataRevision", sfdcId)
 
-        val previousBody = minioService.downloadMetadataHistoryBody(entityType, sfdcId, historyId)
-            ?: throw ResourceNotFoundException("Historical body not found in MinIO", "MetadataHistory", "$sfdcId/$historyId")
-
-        return MetadataDiffDto(previousBody = previousBody, latestBody = latestBody)
+        return MetadataDiffDto(
+            previousBody = fromBody,
+            latestBody = toBody,
+            fromRevisionId = fromRevision.id,
+            toRevisionId = toRevision.id,
+            fromChangedAt = fromRevision.changedAt,
+            toChangedAt = toRevision.changedAt
+        )
     }
 
-    override fun getDiffBetweenHistory(entityType: String, sfdcId: String, fromHistoryId: Long, toHistoryId: Long): MetadataDiffDto? {
+    override fun getDiffBetweenHistory(
+        entityType: String,
+        sfdcId: String,
+        fromHistoryId: Long,
+        toHistoryId: Long
+    ): MetadataDiffDto? = getDiffBetweenRevisions(entityType, sfdcId, fromHistoryId, toHistoryId)
+
+    override fun getDiffBetweenRevisions(
+        entityType: String,
+        sfdcId: String,
+        fromRevisionId: Long,
+        toRevisionId: Long
+    ): MetadataDiffDto? {
         validateEntityType(entityType)
-        val fromBody = minioService.downloadMetadataHistoryBody(entityType, sfdcId, fromHistoryId)
-            ?: throw ResourceNotFoundException("Historical body not found in MinIO", "MetadataHistory", "$sfdcId/$fromHistoryId")
+        val orgId = orgContextService.getActiveOrgId()
+        val fromRevision = revisionStore.getRevision(orgId, entityType, sfdcId, fromRevisionId)
+            ?: throw ResourceNotFoundException("From revision not found", "MetadataRevision", "$sfdcId/$fromRevisionId")
+        val toRevision = revisionStore.getRevision(orgId, entityType, sfdcId, toRevisionId)
+            ?: throw ResourceNotFoundException("To revision not found", "MetadataRevision", "$sfdcId/$toRevisionId")
+        val fromBody = revisionStore.getRevisionBody(orgId, entityType, sfdcId, fromRevisionId)
+            ?: throw ResourceNotFoundException("From revision body not found in MinIO", "MetadataRevision", "$sfdcId/$fromRevisionId")
+        val toBody = revisionStore.getRevisionBody(orgId, entityType, sfdcId, toRevisionId)
+            ?: throw ResourceNotFoundException("To revision body not found in MinIO", "MetadataRevision", "$sfdcId/$toRevisionId")
 
-        val toBody = minioService.downloadMetadataHistoryBody(entityType, sfdcId, toHistoryId)
-            ?: throw ResourceNotFoundException("Historical body not found in MinIO", "MetadataHistory", "$sfdcId/$toHistoryId")
+        return MetadataDiffDto(
+            previousBody = fromBody,
+            latestBody = toBody,
+            fromRevisionId = fromRevision.id,
+            toRevisionId = toRevision.id,
+            fromChangedAt = fromRevision.changedAt,
+            toChangedAt = toRevision.changedAt
+        )
+    }
 
-        return MetadataDiffDto(previousBody = fromBody, latestBody = toBody)
+    override fun getDefaultDiff(entityType: String, sfdcId: String): MetadataDiffDto? {
+        validateEntityType(entityType)
+        val orgId = orgContextService.getActiveOrgId()
+        val history = revisionStore.getHistory(orgId, entityType, sfdcId)
+        if (history.isEmpty()) return null
+        val latest = history.first()
+        val previous = history.getOrNull(1) ?: latest
+        return getDiffBetweenRevisions(entityType, sfdcId, previous.id!!, latest.id!!)
     }
 
     private fun validateEntityType(type: String) {
-        if (type != "ApexClass" && type != "ApexTrigger") {
-            throw ResourceNotFoundException("Invalid metadata type: $type. Must be 'ApexClass' or 'ApexTrigger'", "EntityType", type)
+        if (type !in SUPPORTED_TYPES) {
+            throw ValidationException(
+                "Invalid metadata type: $type. Must be one of ${SUPPORTED_TYPES.joinToString()}",
+                "type"
+            )
         }
+    }
+
+    companion object {
+        val SUPPORTED_TYPES = setOf("ApexClass", "ApexTrigger", "ApexPage")
     }
 }

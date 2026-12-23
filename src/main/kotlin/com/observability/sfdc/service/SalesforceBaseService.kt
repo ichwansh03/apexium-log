@@ -47,6 +47,28 @@ abstract class SalesforceBaseService(
         return UriComponentsBuilder.fromUriString(baseUrl)
     }
 
+    protected fun <T> querySalesforceStrict(
+        operationName: String,
+        query: String,
+        typeReference: ParameterizedTypeReference<SalesforceQueryResult<T>>,
+        useTooling: Boolean = true
+    ): List<T> {
+        val tokenResponse = authService.getAccessToken()
+            ?: throw IllegalStateException("No Salesforce access token available for $operationName")
+        val accessToken = tokenResponse.accessToken
+            ?: throw IllegalStateException("Salesforce access token missing for $operationName")
+        val instanceUrl = tokenResponse.instanceUrl
+            ?: throw IllegalStateException("Salesforce instance URL missing for $operationName")
+
+        val uri = buildUri(instanceUrl, "query", useTooling)
+            .queryParam("q", query)
+            .build()
+            .toUri()
+        val entity = HttpEntity<Unit>(createHeaders(accessToken))
+        val response = restTemplate.exchange(uri, HttpMethod.GET, entity, typeReference)
+        return response.body?.records ?: emptyList()
+    }
+
     override fun <T> querySalesforce(
         operationName: String,
         query: String,
