@@ -5,7 +5,12 @@ import com.fasterxml.jackson.annotation.JsonProperty
 import jakarta.persistence.*
 
 @Entity
-@Table(name = "users")
+@Table(
+    name = "users",
+    uniqueConstraints = [
+        UniqueConstraint(name = "uk_users_org_sfdc", columnNames = ["org_id", "sfdc_id"])
+    ]
+)
 @JsonIgnoreProperties(ignoreUnknown = true)
 data class User(
     @Id
@@ -15,7 +20,7 @@ data class User(
     @Column(name = "org_id", nullable = true, columnDefinition = "VARCHAR(18) DEFAULT 'UNKNOWN'")
     val orgId: String?,
 
-    @Column(name = "sfdc_id", unique = true)
+    @Column(name = "sfdc_id", nullable = false)
     val sfdcId: String,
 
     val name: String?,

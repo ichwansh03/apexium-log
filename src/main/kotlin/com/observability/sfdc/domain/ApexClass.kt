@@ -3,7 +3,12 @@ package com.observability.sfdc.domain
 import jakarta.persistence.*
 
 @Entity
-@Table(name = "apex_classes")
+@Table(
+    name = "apex_classes",
+    uniqueConstraints = [
+        UniqueConstraint(name = "uk_apex_classes_org_sfdc", columnNames = ["org_id", "sfdc_id"])
+    ]
+)
 data class ApexClass(
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
@@ -12,7 +17,7 @@ data class ApexClass(
     @Column(name = "org_id", nullable = true, columnDefinition = "VARCHAR(18) DEFAULT 'UNKNOWN'")
     val orgId: String?,
 
-    @Column(name = "sfdc_id", unique = true)
+    @Column(name = "sfdc_id", nullable = false)
     val sfdcId: String,
 
     val name: String?,

@@ -10,6 +10,7 @@ import com.observability.sfdc.dto.DebugLevelDto
 import com.observability.sfdc.dto.MetadataDetailDto
 import com.observability.sfdc.dto.MetadataDiffDto
 import com.observability.sfdc.dto.MetadataHistoryDto
+import com.observability.sfdc.dto.MetadataSyncStatusDto
 import com.observability.sfdc.dto.ReportDescribeDto
 import com.observability.sfdc.dto.ReportDto
 import com.observability.sfdc.dto.ReportSoqlDto
@@ -20,6 +21,8 @@ import com.observability.sfdc.service.DebugLevelMetadataService
 import com.observability.sfdc.service.MetadataDetailService
 import com.observability.sfdc.service.MetadataHistoryService
 import com.observability.sfdc.service.ReportMetadataService
+import com.observability.sfdc.service.impl.MetadataSyncStatusService
+import com.observability.sfdc.service.impl.OrgContextService
 import io.swagger.v3.oas.annotations.Operation
 import io.swagger.v3.oas.annotations.tags.Tag
 import org.springframework.validation.annotation.Validated
@@ -36,8 +39,16 @@ class SalesforceMetadataController(
     private val debugLevelMetadataService: DebugLevelMetadataService,
     private val reportMetadataService: ReportMetadataService,
     private val metadataDetailService: MetadataDetailService,
-    private val metadataHistoryService: MetadataHistoryService
+    private val metadataHistoryService: MetadataHistoryService,
+    private val metadataSyncStatusService: MetadataSyncStatusService,
+    private val orgContextService: OrgContextService
 ) {
+
+    @GetMapping("/sync-status")
+    @Operation(summary = "Get Metadata Sync Status", description = "Returns the current metadata baseline/incremental sync state for the active Salesforce org.")
+    fun getSyncStatus(): MetadataSyncStatusDto {
+        return metadataSyncStatusService.getStatus(orgContextService.getActiveOrgId())
+    }
 
     @GetMapping("/details/{type}/{id}")
     @Operation(summary = "Get Metadata Details", description = "Retrieves deep details for a specific Apex class or trigger, including coverage and related test classes.")

@@ -11,6 +11,7 @@ import org.springframework.http.HttpMethod
 import org.springframework.http.MediaType
 import org.springframework.web.client.RestTemplate
 import org.springframework.web.util.UriComponentsBuilder
+import java.net.URI
 
 abstract class SalesforceBaseService(
     protected val authService: SalesforceAuthService,
@@ -67,6 +68,55 @@ abstract class SalesforceBaseService(
         val entity = HttpEntity<Unit>(createHeaders(accessToken))
         val response = restTemplate.exchange(uri, HttpMethod.GET, entity, typeReference)
         return response.body?.records ?: emptyList()
+    }
+
+    protected fun <T> streamSalesforcePages(
+        operationName: String,
+        query: String,
+        typeReference: ParameterizedTypeReference<SalesforceQueryResult<T>>,
+        expectedOrgId: String? = null,
+        useTooling: Boolean = true,
+        batchSize: Int = 200,
+        shouldContinue: () -> Boolean = { true },
+        onPage: (List<T>) -> Unit
+    ): Int {
+        val tokenResponse = authService.getAccessToken()
+            ?: throw IllegalStateException("No Salesforce access token available for $operationName")
+        val accessToken = tokenResponse.accessToken
+            ?: throw IllegalStateException("Salesforce access token missing for $operationName")
+        val instanceUrl = tokenResponse.instanceUrl
+            ?: throw IllegalStateException("Salesforce instance URL missing for $operationName")
+        if (expectedOrgId != null && tokenResponse.orgId != expectedOrgId) {
+            throw IllegalStateException(
+                "Salesforce token org mismatch for $operationName: expected $expectedOrgId, got ${tokenResponse.orgId}"
+            )
+        }
+
+        val headers = createHeaders(accessToken).apply {
+            if (batchSize > 0) set("Sforce-Query-Options", "batchSize=$batchSize")
+        }
+        var uri: URI = buildUri(instanceUrl, "query", useTooling)
+            .queryParam("q", query)
+            .build()
+            .toUri()
+        var pages = 0
+
+        while (shouldContinue()) {
+            val body = restTemplate.exchange(
+                uri,
+                HttpMethod.GET,
+                HttpEntity<Unit>(headers),
+                typeReference
+            ).body ?: break
+            pages++
+            if (body.records.isNotEmpty()) {
+                onPage(body.records)
+            }
+            if (body.done) break
+            val next = body.nextRecordsUrl ?: break
+            uri = URI.create(if (next.startsWith("http://") || next.startsWith("https://")) next else instanceUrl + next)
+        }
+        return pages
     }
 
     override fun <T> querySalesforce(

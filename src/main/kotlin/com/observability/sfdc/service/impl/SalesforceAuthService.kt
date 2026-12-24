@@ -14,6 +14,7 @@ import org.springframework.stereotype.Service
 import org.springframework.util.LinkedMultiValueMap
 import org.springframework.web.client.HttpClientErrorException
 import org.springframework.web.client.RestTemplate
+import java.security.MessageDigest
 
 @Service
 class SalesforceAuthService(
@@ -26,8 +27,20 @@ class SalesforceAuthService(
 ) : AuthService {
     private val restTemplate = RestTemplate()
     private val logger = LoggerFactory.getLogger(SalesforceAuthService::class.java)
+    private val credentialFingerprint: String = run {
+        val raw = "$loginUrl|$clientId|$clientSecret|$grantType"
+        MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+            .take(24)
+    }
 
-    @Cacheable(value = ["sf_tokens"], key = "@orgContextService.getActiveOrgId() + ':token'", unless = "#result == null")
+    fun tokenCacheKey(): String = "credentials:$credentialFingerprint:token"
+
+    @Cacheable(
+        value = ["sf_tokens"],
+        key = "@salesforceAuthService.tokenCacheKey()",
+        unless = "#result == null"
+    )
     override fun getAccessToken(): SalesforceTokenResponse? {
         val url = "$loginUrl/services/oauth2/token"
         
