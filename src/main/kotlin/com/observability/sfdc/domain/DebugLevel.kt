@@ -3,7 +3,12 @@ package com.observability.sfdc.domain
 import jakarta.persistence.*
 
 @Entity
-@Table(name = "debug_levels")
+@Table(
+    name = "debug_levels",
+    uniqueConstraints = [
+        UniqueConstraint(name = "uk_debug_levels_org_sfdc", columnNames = ["org_id", "sfdc_id"])
+    ]
+)
 data class DebugLevel(
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
@@ -12,7 +17,7 @@ data class DebugLevel(
     @Column(name = "org_id", nullable = true, columnDefinition = "VARCHAR(18) DEFAULT 'UNKNOWN'")
     val orgId: String?,
 
-    @Column(name = "sfdc_id", unique = true)
+    @Column(name = "sfdc_id", nullable = false)
     val sfdcId: String,
 
     val developerName: String?,

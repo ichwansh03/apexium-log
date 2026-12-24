@@ -6,5 +6,6 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 data class SalesforceQueryResult<T>(
     val totalSize: Int,
     val done: Boolean,
-    val records: List<T>
+    val records: List<T>,
+    val nextRecordsUrl: String? = null
 )

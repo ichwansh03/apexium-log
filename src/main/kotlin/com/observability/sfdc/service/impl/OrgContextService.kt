@@ -2,13 +2,20 @@ package com.observability.sfdc.service.impl
 
 import com.observability.sfdc.dto.SalesforceTokenResponse
 import org.slf4j.LoggerFactory
+import org.springframework.context.ApplicationEventPublisher
 import org.springframework.data.redis.core.ScanOptions
 import org.springframework.data.redis.core.StringRedisTemplate
 import org.springframework.stereotype.Service
 
+data class OrgSwitchedEvent(
+    val previousOrgId: String?,
+    val orgId: String
+)
+
 @Service
 class OrgContextService(
-    private val redisTemplate: StringRedisTemplate
+    private val redisTemplate: StringRedisTemplate,
+    private val eventPublisher: ApplicationEventPublisher
 ) {
     private val logger = LoggerFactory.getLogger(OrgContextService::class.java)
     private val ACTIVE_ORG_KEY = "system:active_org"
@@ -17,9 +24,17 @@ class OrgContextService(
     @Volatile
     private var currentOrgId: String? = null
 
+    @Volatile
+    private var orgEpoch: Long = 0
+
     fun getActiveOrgId(): String {
         return currentOrgId ?: redisTemplate.opsForValue().get(ACTIVE_ORG_KEY) ?: "UNKNOWN_ORG"
     }
+
+    fun currentEpoch(): Long = orgEpoch
+
+    fun isCurrentOrg(orgId: String, epoch: Long): Boolean =
+        orgEpoch == epoch && getActiveOrgId() == orgId
 
     fun ensureActiveOrg(tokenResponse: SalesforceTokenResponse) {
         val orgId = extractOrgId(tokenResponse)
@@ -29,16 +44,17 @@ class OrgContextService(
         }
 
         val previousOrgId = currentOrgId ?: redisTemplate.opsForValue().get(ACTIVE_ORG_KEY)
+        if (previousOrgId == orgId) {
+            currentOrgId = orgId
+            return
+        }
 
         currentOrgId = orgId
+        orgEpoch++
         redisTemplate.opsForValue().set(ACTIVE_ORG_KEY, orgId)
-
-        if (previousOrgId != null && previousOrgId != orgId) {
-            logger.warn("Org switch detected: $previousOrgId -> $orgId. Flushing stale caches.")
-            flushAllSalesforceCaches()
-        } else if (previousOrgId == null) {
-            logger.info("Active org set: $orgId")
-        }
+        flushAllSalesforceCaches()
+        logger.warn("Org switch detected: $previousOrgId -> $orgId. Flushed stale caches and queued baseline sync.")
+        eventPublisher.publishEvent(OrgSwitchedEvent(previousOrgId, orgId))
     }
 
     fun flushAllSalesforceCaches() {

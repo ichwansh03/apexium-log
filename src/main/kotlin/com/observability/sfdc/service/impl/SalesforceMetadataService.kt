@@ -30,11 +30,14 @@ import org.springframework.data.domain.PageRequest
 import org.springframework.data.domain.Sort
 import org.springframework.http.HttpEntity
 import org.springframework.http.HttpMethod
+import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.stereotype.Service
-import org.springframework.transaction.annotation.Transactional
+import org.springframework.transaction.PlatformTransactionManager
+import org.springframework.transaction.support.TransactionTemplate
 import java.time.Instant
 import java.time.OffsetDateTime
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.ConcurrentHashMap
 
 @Service
 class SalesforceMetadataService(
@@ -47,11 +50,16 @@ class SalesforceMetadataService(
     private val reportRepository: ReportRepository,
     private val reportToSoqlConverter: ReportToSoqlConverter,
     private val orgContextService: OrgContextService,
+    private val syncStatusService: MetadataSyncStatusService,
+    transactionManager: PlatformTransactionManager,
+    private val jdbcTemplate: JdbcTemplate,
     @Value($$"${salesforce.api-version}") apiVersion: String
     ) : SalesforceBaseService(authService, apiVersion), ApexClassMetadataService, ApexTriggerMetadataService, ApexPageMetadataService, DebugLevelMetadataService, ReportMetadataService, MetadataDetailService, MetadataCaptureService {
 
     private val salesforceIdPattern = Regex("^[a-zA-Z0-9]{15}(?:[a-zA-Z0-9]{3})?$")
     private val sfdcDateFormatter = DateTimeFormatter.ISO_OFFSET_DATE_TIME
+    private val transactionTemplate = TransactionTemplate(transactionManager)
+    private val activeCaptureOrgs = ConcurrentHashMap.newKeySet<String>()
 
     private fun currentOrgId(): String = orgContextService.getActiveOrgId()
 
@@ -132,7 +140,6 @@ class SalesforceMetadataService(
         key = "@orgContextService.getActiveOrgId() + ':debug_levels:' + (#name ?: 'all') + ':' + #limit + ':' + #offset",
         unless = "#result == null"
     )
-    @Transactional
     override fun getAllDebugLevels(name: String?, limit: Int, offset: Int): List<DebugLevelDto> {
         var query = "SELECT Id, DeveloperName, MasterLabel, ApexCode, ApexProfiling, Callout, Database, System, Validation, Visualforce, Workflow FROM DebugLevel "
         if (!name.isNullOrBlank()) {
@@ -254,50 +261,33 @@ class SalesforceMetadataService(
 
     private fun fetchCoverageForMetadata(ids: List<String>): Map<String, ApexCodeCoverageDto> {
         if (ids.isEmpty()) return emptyMap()
-        val idList = ids.joinToString(",") { "'$it'" }
-        val query = "SELECT ApexClassOrTriggerId, NumLinesCovered, NumLinesUncovered FROM ApexCodeCoverageAggregate WHERE ApexClassOrTriggerId IN ($idList)"
-        return querySalesforce("querying coverage", query, object : ParameterizedTypeReference<SalesforceQueryResult<ApexCodeCoverageDto>>() {})
-            .associateBy { it.apexClassOrTriggerId }
+        return ids.chunked(200).flatMap { chunk ->
+            val idList = chunk.joinToString(",") { "'$it'" }
+            val query = "SELECT ApexClassOrTriggerId, NumLinesCovered, NumLinesUncovered FROM ApexCodeCoverageAggregate WHERE ApexClassOrTriggerId IN ($idList)"
+            querySalesforce("querying coverage", query, object : ParameterizedTypeReference<SalesforceQueryResult<ApexCodeCoverageDto>>() {})
+        }.associateBy { it.apexClassOrTriggerId }
     }
 
     // --- Search methods ---
     override fun searchClasses(name: String?, limit: Int, offset: Int): List<ApexClass> {
         val pageable = PageRequest.of(offset / limit, limit, Sort.by("name").ascending())
         val orgId = currentOrgId()
-        if (!name.isNullOrBlank()) {
-            val dtos = fetchApexClassesFromSalesforce(name, 200, 0)
-            syncClassesToDatabase(dtos)
-        } else if (classRepository.countByOrgId(orgId) == 0L) {
-            val dtos = fetchApexClassesFromSalesforce(null, 200, 0)
-            syncClassesToDatabase(dtos)
-        }
-        return if (name.isNullOrBlank()) classRepository.findAllByOrgId(orgId, pageable) else classRepository.findByOrgIdAndNameContainingIgnoreCase(orgId, name, pageable)
+        return if (name.isNullOrBlank()) classRepository.findAllByOrgId(orgId, pageable)
+        else classRepository.findByOrgIdAndNameContainingIgnoreCase(orgId, name, pageable)
     }
 
     override fun searchTriggers(name: String?, limit: Int, offset: Int): List<ApexTrigger> {
         val pageable = PageRequest.of(offset / limit, limit, Sort.by("name").ascending())
         val orgId = currentOrgId()
-        if (!name.isNullOrBlank()) {
-            val dtos = fetchApexTriggersFromSalesforce(name, 200, 0)
-            syncTriggersToDatabase(dtos)
-        } else if (triggerRepository.countByOrgId(orgId) == 0L) {
-            val dtos = fetchApexTriggersFromSalesforce(null, 200, 0)
-            syncTriggersToDatabase(dtos)
-        }
-        return if (name.isNullOrBlank()) triggerRepository.findAllByOrgId(orgId, pageable) else triggerRepository.findByOrgIdAndNameContainingIgnoreCaseOrSobjectContainingIgnoreCase(orgId, name, pageable)
+        return if (name.isNullOrBlank()) triggerRepository.findAllByOrgId(orgId, pageable)
+        else triggerRepository.findByOrgIdAndNameContainingIgnoreCaseOrSobjectContainingIgnoreCase(orgId, name, pageable)
     }
 
     override fun searchApexPages(name: String?, limit: Int, offset: Int): List<ApexPage> {
         val pageable = PageRequest.of(offset / limit, limit, Sort.by("name").ascending())
         val orgId = currentOrgId()
-        if (!name.isNullOrBlank()) {
-            val dtos = fetchApexPagesFromSalesforce(name, 200, 0)
-            syncApexPagesToDatabase(dtos)
-        } else if (apexPageRepository.countByOrgId(orgId) == 0L) {
-            val dtos = fetchApexPagesFromSalesforce(null, 200, 0)
-            syncApexPagesToDatabase(dtos)
-        }
-        return if (name.isNullOrBlank()) apexPageRepository.findAllByOrgId(orgId, pageable) else apexPageRepository.findByOrgIdAndNameContainingIgnoreCase(orgId, name, pageable)
+        return if (name.isNullOrBlank()) apexPageRepository.findAllByOrgId(orgId, pageable)
+        else apexPageRepository.findByOrgIdAndNameContainingIgnoreCase(orgId, name, pageable)
     }
 
     override fun searchDebugLevels(name: String?, limit: Int, offset: Int): List<DebugLevel> {
@@ -360,182 +350,269 @@ class SalesforceMetadataService(
     override fun syncDebugLevelsToDatabase(dtos: List<DebugLevelDto>) {
         val orgId = currentOrgId()
         dtos.distinctBy { it.id }.forEach { dto ->
-            val entity = debugLevelRepository.findByOrgIdAndSfdcId(orgId, dto.id).orElse(DebugLevel(orgId = orgId, sfdcId = dto.id, developerName = dto.developerName, masterLabel = dto.masterLabel, apexCode = dto.apexCode, apexProfiling = dto.apexProfiling, callout = dto.callout, database = dto.database, system = dto.system, validation = dto.validation, visualforce = dto.visualforce, workflow = dto.workflow))
-            debugLevelRepository.save(entity.copy(developerName = dto.developerName, masterLabel = dto.masterLabel, apexCode = dto.apexCode, apexProfiling = dto.apexProfiling, callout = dto.callout, database = dto.database, system = dto.system, validation = dto.validation, visualforce = dto.visualforce, workflow = dto.workflow))
+            try {
+                transactionTemplate.executeWithoutResult {
+                    acquireLock("listing:DebugLevel:$orgId:${dto.id}")
+                    val entity = debugLevelRepository.findByOrgIdAndSfdcId(orgId, dto.id).orElse(DebugLevel(orgId = orgId, sfdcId = dto.id, developerName = dto.developerName, masterLabel = dto.masterLabel, apexCode = dto.apexCode, apexProfiling = dto.apexProfiling, callout = dto.callout, database = dto.database, system = dto.system, validation = dto.validation, visualforce = dto.visualforce, workflow = dto.workflow))
+                    debugLevelRepository.save(entity.copy(developerName = dto.developerName, masterLabel = dto.masterLabel, apexCode = dto.apexCode, apexProfiling = dto.apexProfiling, callout = dto.callout, database = dto.database, system = dto.system, validation = dto.validation, visualforce = dto.visualforce, workflow = dto.workflow))
+                }
+            } catch (e: Exception) {
+                logger.error("Failed to sync DebugLevel ${dto.id}: ${e.message}", e)
+            }
         }
     }
 
     override fun syncClassesToDatabase(dtos: List<ApexClassDto>) {
         val orgId = currentOrgId()
         dtos.distinctBy { it.id }.forEach { dto ->
-            syncMetadataBody(
-                entityType = "ApexClass",
-                sfdcId = dto.id,
-                apiName = dto.name,
-                orgId = orgId,
-                body = dto.body,
-                apiVersion = dto.apiVersion,
-                lastModifiedDate = dto.lastModifiedDate,
-                lastModifiedByName = dto.lastModifiedBy?.name,
-                source = "sync"
-            )
-            val entity = classRepository.findByOrgIdAndSfdcId(orgId, dto.id).orElse(ApexClass(orgId = orgId, sfdcId = dto.id, name = dto.name, apiVersion = dto.apiVersion, status = dto.status, lengthWithoutComments = dto.lengthWithoutComments, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, numLinesCovered = dto.coverage?.numLinesCovered, numLinesUncovered = dto.coverage?.numLinesUncovered))
-            classRepository.save(entity.copy(name = dto.name, apiVersion = dto.apiVersion, status = dto.status, lengthWithoutComments = dto.lengthWithoutComments, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, numLinesCovered = dto.coverage?.numLinesCovered, numLinesUncovered = dto.coverage?.numLinesUncovered))
+            try {
+                transactionTemplate.executeWithoutResult {
+                    syncMetadataBody(
+                        entityType = "ApexClass",
+                        sfdcId = dto.id,
+                        apiName = dto.name,
+                        orgId = orgId,
+                        body = dto.body,
+                        apiVersion = dto.apiVersion,
+                        lastModifiedDate = dto.lastModifiedDate,
+                        lastModifiedByName = dto.lastModifiedBy?.name,
+                        source = "sync"
+                    )
+                    acquireLock("listing:ApexClass:$orgId:${dto.id}")
+                    val entity = classRepository.findByOrgIdAndSfdcId(orgId, dto.id).orElse(ApexClass(orgId = orgId, sfdcId = dto.id, name = dto.name, apiVersion = dto.apiVersion, status = dto.status, lengthWithoutComments = dto.lengthWithoutComments, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, numLinesCovered = dto.coverage?.numLinesCovered, numLinesUncovered = dto.coverage?.numLinesUncovered))
+                    classRepository.save(entity.copy(name = dto.name, apiVersion = dto.apiVersion, status = dto.status, lengthWithoutComments = dto.lengthWithoutComments, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, numLinesCovered = dto.coverage?.numLinesCovered, numLinesUncovered = dto.coverage?.numLinesUncovered))
+                }
+            } catch (e: Exception) {
+                logger.error("Failed to sync ApexClass ${dto.id}: ${e.message}", e)
+            }
         }
     }
 
     override fun syncTriggersToDatabase(dtos: List<ApexTriggerDto>) {
         val orgId = currentOrgId()
         dtos.distinctBy { it.id }.forEach { dto ->
-            syncMetadataBody(
-                entityType = "ApexTrigger",
-                sfdcId = dto.id,
-                apiName = dto.name,
-                orgId = orgId,
-                body = dto.body,
-                apiVersion = dto.apiVersion,
-                lastModifiedDate = dto.lastModifiedDate,
-                lastModifiedByName = dto.lastModifiedBy?.name,
-                source = "sync"
-            )
-            val entity = triggerRepository.findByOrgIdAndSfdcId(orgId, dto.id).orElse(ApexTrigger(orgId = orgId, sfdcId = dto.id, name = dto.name, sobject = dto.tableEnumOrId, apiVersion = dto.apiVersion, status = dto.status, usageBeforeInsert = dto.usageBeforeInsert, usageBeforeUpdate = dto.usageBeforeUpdate, usageBeforeDelete = dto.usageBeforeDelete, usageAfterInsert = dto.usageAfterInsert, usageAfterUpdate = dto.usageAfterUpdate, usageAfterDelete = dto.usageAfterDelete, usageAfterUndelete = dto.usageAfterUndelete, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, numLinesCovered = dto.coverage?.numLinesCovered, numLinesUncovered = dto.coverage?.numLinesUncovered))
-            triggerRepository.save(entity.copy(name = dto.name, sobject = dto.tableEnumOrId, apiVersion = dto.apiVersion, status = dto.status, usageBeforeInsert = dto.usageBeforeInsert, usageBeforeUpdate = dto.usageBeforeUpdate, usageBeforeDelete = dto.usageBeforeDelete, usageAfterInsert = dto.usageAfterInsert, usageAfterUpdate = dto.usageAfterUpdate, usageAfterDelete = dto.usageAfterDelete, usageAfterUndelete = dto.usageAfterUndelete, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, numLinesCovered = dto.coverage?.numLinesCovered, numLinesUncovered = dto.coverage?.numLinesUncovered))
+            try {
+                transactionTemplate.executeWithoutResult {
+                    syncMetadataBody(
+                        entityType = "ApexTrigger",
+                        sfdcId = dto.id,
+                        apiName = dto.name,
+                        orgId = orgId,
+                        body = dto.body,
+                        apiVersion = dto.apiVersion,
+                        lastModifiedDate = dto.lastModifiedDate,
+                        lastModifiedByName = dto.lastModifiedBy?.name,
+                        source = "sync"
+                    )
+                    acquireLock("listing:ApexTrigger:$orgId:${dto.id}")
+                    val entity = triggerRepository.findByOrgIdAndSfdcId(orgId, dto.id).orElse(ApexTrigger(orgId = orgId, sfdcId = dto.id, name = dto.name, sobject = dto.tableEnumOrId, apiVersion = dto.apiVersion, status = dto.status, usageBeforeInsert = dto.usageBeforeInsert, usageBeforeUpdate = dto.usageBeforeUpdate, usageBeforeDelete = dto.usageBeforeDelete, usageAfterInsert = dto.usageAfterInsert, usageAfterUpdate = dto.usageAfterUpdate, usageAfterDelete = dto.usageAfterDelete, usageAfterUndelete = dto.usageAfterUndelete, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, numLinesCovered = dto.coverage?.numLinesCovered, numLinesUncovered = dto.coverage?.numLinesUncovered))
+                    triggerRepository.save(entity.copy(name = dto.name, sobject = dto.tableEnumOrId, apiVersion = dto.apiVersion, status = dto.status, usageBeforeInsert = dto.usageBeforeInsert, usageBeforeUpdate = dto.usageBeforeUpdate, usageBeforeDelete = dto.usageBeforeDelete, usageAfterInsert = dto.usageAfterInsert, usageAfterUpdate = dto.usageAfterUpdate, usageAfterDelete = dto.usageAfterDelete, usageAfterUndelete = dto.usageAfterUndelete, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, numLinesCovered = dto.coverage?.numLinesCovered, numLinesUncovered = dto.coverage?.numLinesUncovered))
+                }
+            } catch (e: Exception) {
+                logger.error("Failed to sync ApexTrigger ${dto.id}: ${e.message}", e)
+            }
         }
     }
 
     override fun syncApexPagesToDatabase(dtos: List<ApexPageDto>) {
         val orgId = currentOrgId()
         dtos.distinctBy { it.id }.forEach { dto ->
-            syncMetadataBody(
-                entityType = "ApexPage",
-                sfdcId = dto.id,
-                apiName = dto.name,
-                orgId = orgId,
-                body = dto.markup,
-                apiVersion = dto.apiVersion,
-                lastModifiedDate = dto.lastModifiedDate,
-                lastModifiedByName = dto.lastModifiedBy?.name,
-                source = "sync"
-            )
-            val entity = apexPageRepository.findByOrgIdAndSfdcId(orgId, dto.id).orElse(
-                ApexPage(
-                    orgId = orgId,
-                    sfdcId = dto.id,
-                    name = dto.name,
-                    apiVersion = dto.apiVersion,
-                    lastModifiedDate = dto.lastModifiedDate,
-                    lastModifiedByName = dto.lastModifiedBy?.name,
-                    createdDate = dto.createdDate,
-                    createdByName = dto.createdBy?.name
-                )
-            )
-            apexPageRepository.save(
-                entity.copy(
-                    name = dto.name,
-                    apiVersion = dto.apiVersion,
-                    lastModifiedDate = dto.lastModifiedDate,
-                    lastModifiedByName = dto.lastModifiedBy?.name,
-                    createdDate = dto.createdDate,
-                    createdByName = dto.createdBy?.name
-                )
-            )
+            try {
+                transactionTemplate.executeWithoutResult {
+                    syncMetadataBody(
+                        entityType = "ApexPage",
+                        sfdcId = dto.id,
+                        apiName = dto.name,
+                        orgId = orgId,
+                        body = dto.markup,
+                        apiVersion = dto.apiVersion,
+                        lastModifiedDate = dto.lastModifiedDate,
+                        lastModifiedByName = dto.lastModifiedBy?.name,
+                        source = "sync"
+                    )
+                    acquireLock("listing:ApexPage:$orgId:${dto.id}")
+                    val entity = apexPageRepository.findByOrgIdAndSfdcId(orgId, dto.id).orElse(
+                        ApexPage(
+                            orgId = orgId,
+                            sfdcId = dto.id,
+                            name = dto.name,
+                            apiVersion = dto.apiVersion,
+                            lastModifiedDate = dto.lastModifiedDate,
+                            lastModifiedByName = dto.lastModifiedBy?.name,
+                            createdDate = dto.createdDate,
+                            createdByName = dto.createdBy?.name
+                        )
+                    )
+                    apexPageRepository.save(
+                        entity.copy(
+                            name = dto.name,
+                            apiVersion = dto.apiVersion,
+                            lastModifiedDate = dto.lastModifiedDate,
+                            lastModifiedByName = dto.lastModifiedBy?.name,
+                            createdDate = dto.createdDate,
+                            createdByName = dto.createdBy?.name
+                        )
+                    )
+                }
+            } catch (e: Exception) {
+                logger.error("Failed to sync ApexPage ${dto.id}: ${e.message}", e)
+            }
         }
     }
 
     override fun syncReportsToDatabase(dtos: List<ReportDto>) {
         val orgId = currentOrgId()
         dtos.distinctBy { it.id }.forEach { dto ->
-            val entity = reportRepository.findByOrgIdAndSfdcId(orgId, dto.id).orElse(Report(orgId = orgId, sfdcId = dto.id, name = dto.name, developerName = dto.developerName, folderName = dto.folderName, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name))
-            reportRepository.save(entity.copy(name = dto.name, developerName = dto.developerName, folderName = dto.folderName, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name))
+            try {
+                transactionTemplate.executeWithoutResult {
+                    acquireLock("listing:Report:$orgId:${dto.id}")
+                    val entity = reportRepository.findByOrgIdAndSfdcId(orgId, dto.id).orElse(Report(orgId = orgId, sfdcId = dto.id, name = dto.name, developerName = dto.developerName, folderName = dto.folderName, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name))
+                    reportRepository.save(entity.copy(name = dto.name, developerName = dto.developerName, folderName = dto.folderName, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name))
+                }
+            } catch (e: Exception) {
+                logger.error("Failed to sync Report ${dto.id}: ${e.message}", e)
+            }
         }
     }
 
     // --- Incremental metadata capture ---
 
     override fun captureIncrementalChanges(batchSize: Int): Map<String, Int> {
+        authService.getAccessToken()
+            ?: throw IllegalStateException("Salesforce authentication unavailable for metadata capture")
         val orgId = currentOrgId()
-        val results = mutableMapOf<String, Int>()
-        metadataDescriptors().forEach { descriptor ->
-            results[descriptor.entityType] = try {
-                captureType(orgId, descriptor, batchSize)
-            } catch (e: Exception) {
-                logger.error("Failed to capture ${descriptor.entityType} changes: ${e.message}", e)
-                -1
-            }
+        val epoch = orgContextService.currentEpoch()
+        if (!activeCaptureOrgs.add(orgId)) {
+            logger.info("Metadata capture already running for org $orgId; skipping overlapping cycle")
+            return emptyMap()
         }
-        return results
+        return try {
+            val results = mutableMapOf<String, Int>()
+            metadataDescriptors().forEach { descriptor ->
+                if (!orgContextService.isCurrentOrg(orgId, epoch)) {
+                    logger.warn("Org changed before capturing ${descriptor.entityType}; aborting cycle")
+                    return@forEach
+                }
+                val existingWatermark = metadataRevisionStore.getWatermark(orgId, descriptor.entityType)
+                val source = if (existingWatermark == null) "baseline" else "poll"
+                syncStatusService.markRunning(orgId, descriptor.entityType, source)
+                results[descriptor.entityType] = try {
+                    captureType(orgId, epoch, descriptor, batchSize, existingWatermark, source)
+                } catch (e: Exception) {
+                    logger.error("Failed to capture ${descriptor.entityType} changes: ${e.message}", e)
+                    syncStatusService.markFailed(orgId, descriptor.entityType, e.message ?: "Unknown error")
+                    -1
+                }
+            }
+            results
+        } finally {
+            activeCaptureOrgs.remove(orgId)
+        }
     }
 
-    private fun captureType(orgId: String, descriptor: MetadataTypeDescriptor, batchSize: Int): Int {
-        val existingWatermark = metadataRevisionStore.getWatermark(orgId, descriptor.entityType)
-        val source = if (existingWatermark == null) "baseline" else "poll"
+    private fun captureType(
+        orgId: String,
+        epoch: Long,
+        descriptor: MetadataTypeDescriptor,
+        batchSize: Int,
+        existingWatermark: Instant?,
+        source: String
+    ): Int {
         val since = existingWatermark?.minusSeconds(WATERMARK_OVERLAP_SECONDS)
-        var offset = 0
+        val fields = "Id, Name, ApiVersion, LastModifiedDate, LastModifiedBy.Name, SystemModstamp" +
+            descriptor.extraSelect + ", ${descriptor.bodyColumn}"
+        val whereClause = whereClauseWithWatermark(descriptor.baseWhereClause, since)
+        val query = "SELECT $fields FROM ${descriptor.objectName} $whereClause ORDER BY SystemModstamp ASC, Id ASC"
+
         var processed = 0
         var changed = 0
+        var failed = 0
+        var aborted = false
         var maxStamp: Instant? = null
 
-        while (true) {
-            val records = fetchMetadataChanges(descriptor, since, batchSize, offset)
-            if (records.isEmpty()) break
-
-            val coverageMap = if (descriptor.entityType == "ApexClass" || descriptor.entityType == "ApexTrigger") {
-                fetchCoverageForMetadata(records.map { it.id })
-            } else {
-                emptyMap()
-            }
-
-            records.forEach { record ->
-                processed++
-                val content = record.content()
-                if (content != null) {
-                    val revision = metadataRevisionStore.recordSnapshot(
-                        orgId = orgId,
-                        entityType = descriptor.entityType,
-                        sfdcId = record.id,
-                        apiName = record.name,
-                        body = content,
-                        apiVersion = record.apiVersion,
-                        changedAt = parseSfdcDate(record.lastModifiedDate ?: record.systemModstamp),
-                        changedByName = record.lastModifiedBy?.name,
-                        source = source
-                    )
-                    if (revision != null) changed++
+        streamSalesforcePages(
+            operationName = "querying ${descriptor.objectName} changes",
+            query = query,
+            typeReference = object : ParameterizedTypeReference<SalesforceQueryResult<MetadataChangeDto>>() {},
+            expectedOrgId = orgId,
+            useTooling = true,
+            batchSize = batchSize,
+            shouldContinue = {
+                val current = orgContextService.isCurrentOrg(orgId, epoch)
+                if (!current) {
+                    aborted = true
+                    logger.warn("Org changed while streaming ${descriptor.entityType}; aborting without watermark update")
                 }
-                val stamp = parseSfdcDate(record.systemModstamp ?: record.lastModifiedDate)
-                if (stamp != null && (maxStamp == null || stamp.isAfter(maxStamp))) {
-                    maxStamp = stamp
+                current
+            },
+            onPage = page@{ records ->
+                if (aborted || !orgContextService.isCurrentOrg(orgId, epoch)) {
+                    aborted = true
+                    return@page
                 }
-                upsertListingEntity(orgId, descriptor.entityType, record, coverageMap[record.id])
+                val coverageMap = if (descriptor.entityType == "ApexClass" || descriptor.entityType == "ApexTrigger") {
+                    fetchCoverageForMetadata(records.map { it.id })
+                } else {
+                    emptyMap()
+                }
+                records.forEach { record ->
+                    if (aborted || !orgContextService.isCurrentOrg(orgId, epoch)) {
+                        aborted = true
+                        return@forEach
+                    }
+                    processed++
+                    try {
+                        val content = record.content()
+                        val revision = transactionTemplate.execute {
+                            val rev = if (content != null) {
+                                metadataRevisionStore.recordSnapshot(
+                                    orgId = orgId,
+                                    entityType = descriptor.entityType,
+                                    sfdcId = record.id,
+                                    apiName = record.name,
+                                    body = content,
+                                    apiVersion = record.apiVersion,
+                                    changedAt = parseSfdcDate(record.lastModifiedDate ?: record.systemModstamp),
+                                    changedByName = record.lastModifiedBy?.name,
+                                    source = source
+                                )
+                            } else {
+                                null
+                            }
+                            upsertListingEntity(orgId, descriptor.entityType, record, coverageMap[record.id])
+                            rev
+                        }
+                        if (revision != null) changed++
+                    } catch (e: Exception) {
+                        failed++
+                        logger.error("Failed to store ${descriptor.entityType} ${record.id}: ${e.message}", e)
+                    }
+                    val stamp = parseSfdcDate(record.systemModstamp ?: record.lastModifiedDate)
+                    if (stamp != null && (maxStamp == null || stamp.isAfter(maxStamp))) {
+                        maxStamp = stamp
+                    }
+                }
+                syncStatusService.updateProgress(orgId, descriptor.entityType, processed, changed, failed)
             }
+        )
 
-            if (records.size < batchSize) break
-            offset += batchSize
+        if (aborted) {
+            syncStatusService.markFailed(orgId, descriptor.entityType, "Org switched during capture", processed, changed)
+            return changed
+        }
+        if (failed > 0) {
+            syncStatusService.markCompleted(orgId, descriptor.entityType, processed, changed, failed, source)
+            logger.warn("Captured ${descriptor.entityType} for org $orgId with failures: processed=$processed, changed=$changed, failed=$failed; watermark not advanced")
+            return changed
         }
 
         val newWatermark = maxStamp ?: existingWatermark ?: Instant.now()
         if (existingWatermark == null || newWatermark.isAfter(existingWatermark)) {
             metadataRevisionStore.saveWatermark(orgId, descriptor.entityType, newWatermark)
         }
+        syncStatusService.markCompleted(orgId, descriptor.entityType, processed, changed, source = source)
         logger.info("Captured ${descriptor.entityType} changes for org $orgId: processed=$processed, changed=$changed, source=$source")
         return changed
-    }
-
-    private fun fetchMetadataChanges(
-        descriptor: MetadataTypeDescriptor,
-        since: Instant?,
-        limit: Int,
-        offset: Int
-    ): List<MetadataChangeDto> {
-        val fields = "Id, Name, ApiVersion, LastModifiedDate, LastModifiedBy.Name, SystemModstamp" +
-            descriptor.extraSelect + ", ${descriptor.bodyColumn}"
-        val whereClause = whereClauseWithWatermark(descriptor.baseWhereClause, since)
-        val query = "SELECT $fields FROM ${descriptor.objectName} $whereClause ORDER BY SystemModstamp ASC LIMIT $limit OFFSET $offset"
-        return querySalesforceStrict(
-            "querying ${descriptor.objectName} changes",
-            query,
-            object : ParameterizedTypeReference<SalesforceQueryResult<MetadataChangeDto>>() {}
-        )
     }
 
     private fun whereClauseWithWatermark(baseWhereClause: String, since: Instant?): String {
@@ -549,6 +626,7 @@ class SalesforceMetadataService(
     }
 
     private fun upsertListingEntity(orgId: String, entityType: String, record: MetadataChangeDto, coverage: ApexCodeCoverageDto?) {
+        acquireLock("listing:$entityType:$orgId:${record.id}")
         when (entityType) {
             "ApexClass" -> {
                 val existing = classRepository.findByOrgIdAndSfdcId(orgId, record.id).orElse(null)
@@ -650,6 +728,10 @@ class SalesforceMetadataService(
                 )
             }
         }
+    }
+
+    private fun acquireLock(key: String) {
+        jdbcTemplate.queryForList("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", key)
     }
 
     private fun syncMetadataBody(

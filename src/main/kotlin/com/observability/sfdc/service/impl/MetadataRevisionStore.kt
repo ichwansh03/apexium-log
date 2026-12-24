@@ -6,6 +6,7 @@ import com.observability.sfdc.domain.MetadataRevision
 import com.observability.sfdc.repository.MetadataEntityRepository
 import com.observability.sfdc.repository.MetadataPollWatermarkRepository
 import com.observability.sfdc.repository.MetadataRevisionRepository
+import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
 import java.security.MessageDigest
@@ -16,7 +17,8 @@ class MetadataRevisionStore(
     private val entityRepository: MetadataEntityRepository,
     private val revisionRepository: MetadataRevisionRepository,
     private val watermarkRepository: MetadataPollWatermarkRepository,
-    private val minioService: MinioService
+    private val minioService: MinioService,
+    private val jdbcTemplate: JdbcTemplate? = null
 ) {
 
     @Transactional
@@ -31,6 +33,7 @@ class MetadataRevisionStore(
         changedByName: String?,
         source: String
     ): MetadataRevision? {
+        acquireLock("metadata:$orgId:$entityType:$sfdcId")
         val contentHash = sha256(body)
         val existingEntity = entityRepository.findByOrgIdAndEntityTypeAndSfdcId(orgId, entityType, sfdcId).orElse(null)
         val entity = existingEntity ?: entityRepository.save(
@@ -117,6 +120,7 @@ class MetadataRevisionStore(
 
     @Transactional
     fun saveWatermark(orgId: String, entityType: String, watermark: Instant) {
+        acquireLock("watermark:$orgId:$entityType")
         val existing = watermarkRepository.findByOrgIdAndEntityType(orgId, entityType)
         if (existing == null) {
             watermarkRepository.save(
@@ -132,6 +136,13 @@ class MetadataRevisionStore(
         val entity = entityRepository.findByOrgIdAndEntityTypeAndSfdcId(orgId, entityType, sfdcId).orElse(null)
             ?: return
         entityRepository.save(entity.copy(deletedAt = Instant.now(), updatedAt = Instant.now()))
+    }
+
+    private fun acquireLock(key: String) {
+        jdbcTemplate?.queryForList(
+            "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))",
+            key
+        )
     }
 
     private fun sha256(body: String): String {
