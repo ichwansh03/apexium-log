@@ -162,19 +162,6 @@ class MinioService(
         }
     }
 
-    fun deleteMetadataBlob(orgId: String, entityType: String, sfdcId: String, contentHash: String) {
-        try {
-            minioClient.removeObject(
-                RemoveObjectArgs.builder()
-                    .bucket(bucketName)
-                    .`object`(metadataBlobKey(orgId, entityType, sfdcId, contentHash))
-                    .build()
-            )
-        } catch (e: Exception) {
-            logger.warn("Failed to delete metadata blob $entityType/$sfdcId/$contentHash for org $orgId: ${e.message}")
-        }
-    }
-
     private fun compress(data: String): ByteArray {
         val bos = ByteArrayOutputStream()
         GZIPOutputStream(bos).use { it.write(data.toByteArray()) }

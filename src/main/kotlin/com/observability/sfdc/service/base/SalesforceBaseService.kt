@@ -1,7 +1,6 @@
-package com.observability.sfdc.service
+package com.observability.sfdc.service.base
 
 import com.observability.sfdc.dto.SalesforceQueryResult
-import com.observability.sfdc.service.base.SalesforceServiceInterface
 import com.observability.sfdc.service.impl.SalesforceAuthService
 import org.slf4j.LoggerFactory
 import org.springframework.core.ParameterizedTypeReference
@@ -135,11 +134,11 @@ abstract class SalesforceBaseService(
             val response = restTemplate.exchange(uri, HttpMethod.GET, entity, typeReference)
             val result = response.body
             val records = result?.records ?: emptyList()
-            
+
             if (records.isEmpty()) {
                 logger.info("$operationName: Query returned 0 records. Total size in Salesforce: ${result?.totalSize ?: "unknown"}")
             }
-            
+
             records
         }
     }

@@ -131,13 +131,6 @@ class MetadataRevisionStore(
         }
     }
 
-    @Transactional
-    fun markDeleted(orgId: String, entityType: String, sfdcId: String) {
-        val entity = entityRepository.findByOrgIdAndEntityTypeAndSfdcId(orgId, entityType, sfdcId).orElse(null)
-            ?: return
-        entityRepository.save(entity.copy(deletedAt = Instant.now(), updatedAt = Instant.now()))
-    }
-
     private fun acquireLock(key: String) {
         jdbcTemplate?.queryForList(
             "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))",
