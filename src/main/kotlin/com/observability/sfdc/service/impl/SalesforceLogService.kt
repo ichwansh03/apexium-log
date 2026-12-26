@@ -9,7 +9,7 @@ import com.observability.sfdc.repository.LogRepository
 import com.observability.sfdc.service.ApexLogService
 import com.observability.sfdc.service.impl.OrgContextService
 import com.observability.sfdc.service.TraceFlagService
-import com.observability.sfdc.service.SalesforceBaseService
+import com.observability.sfdc.service.base.SalesforceBaseService
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.core.ParameterizedTypeReference
 import org.springframework.http.HttpEntity

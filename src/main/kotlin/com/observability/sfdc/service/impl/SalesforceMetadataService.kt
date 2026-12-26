@@ -22,11 +22,12 @@ import com.observability.sfdc.service.MetadataDetailService
 import com.observability.sfdc.service.impl.OrgContextService
 import com.observability.sfdc.service.ReportMetadataService
 import com.observability.sfdc.util.ReportToSoqlConverter
-import com.observability.sfdc.service.SalesforceBaseService
+import com.observability.sfdc.service.base.SalesforceBaseService
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.cache.annotation.Cacheable
 import org.springframework.core.ParameterizedTypeReference
 import org.springframework.data.domain.PageRequest
+import org.springframework.data.domain.Pageable
 import org.springframework.data.domain.Sort
 import org.springframework.http.HttpEntity
 import org.springframework.http.HttpMethod
@@ -268,37 +269,52 @@ class SalesforceMetadataService(
         }.associateBy { it.apexClassOrTriggerId }
     }
 
+    private fun <T> pagedSearch(
+        orgId: String,
+        name: String?,
+        limit: Int,
+        offset: Int,
+        sortProperty: String,
+        findAll: (String, Pageable) -> List<T>,
+        findByName: (String, String, Pageable) -> List<T>
+    ): List<T> {
+        val pageable = PageRequest.of(offset / limit, limit, Sort.by(sortProperty).ascending())
+        return if (name.isNullOrBlank()) findAll(orgId, pageable) else findByName(orgId, name, pageable)
+    }
+
     // --- Search methods ---
-    override fun searchClasses(name: String?, limit: Int, offset: Int): List<ApexClass> {
-        val pageable = PageRequest.of(offset / limit, limit, Sort.by("name").ascending())
-        val orgId = currentOrgId()
-        return if (name.isNullOrBlank()) classRepository.findAllByOrgId(orgId, pageable)
-        else classRepository.findByOrgIdAndNameContainingIgnoreCase(orgId, name, pageable)
-    }
+    override fun searchClasses(name: String?, limit: Int, offset: Int): List<ApexClass> =
+        pagedSearch(
+            currentOrgId(), name, limit, offset, "name",
+            classRepository::findAllByOrgId,
+            classRepository::findByOrgIdAndNameContainingIgnoreCase
+        )
 
-    override fun searchTriggers(name: String?, limit: Int, offset: Int): List<ApexTrigger> {
-        val pageable = PageRequest.of(offset / limit, limit, Sort.by("name").ascending())
-        val orgId = currentOrgId()
-        return if (name.isNullOrBlank()) triggerRepository.findAllByOrgId(orgId, pageable)
-        else triggerRepository.findByOrgIdAndNameContainingIgnoreCaseOrSobjectContainingIgnoreCase(orgId, name, pageable)
-    }
+    override fun searchTriggers(name: String?, limit: Int, offset: Int): List<ApexTrigger> =
+        pagedSearch(
+            currentOrgId(), name, limit, offset, "name",
+            triggerRepository::findAllByOrgId,
+            triggerRepository::findByOrgIdAndNameContainingIgnoreCaseOrSobjectContainingIgnoreCase
+        )
 
-    override fun searchApexPages(name: String?, limit: Int, offset: Int): List<ApexPage> {
-        val pageable = PageRequest.of(offset / limit, limit, Sort.by("name").ascending())
-        val orgId = currentOrgId()
-        return if (name.isNullOrBlank()) apexPageRepository.findAllByOrgId(orgId, pageable)
-        else apexPageRepository.findByOrgIdAndNameContainingIgnoreCase(orgId, name, pageable)
-    }
+    override fun searchApexPages(name: String?, limit: Int, offset: Int): List<ApexPage> =
+        pagedSearch(
+            currentOrgId(), name, limit, offset, "name",
+            apexPageRepository::findAllByOrgId,
+            apexPageRepository::findByOrgIdAndNameContainingIgnoreCase
+        )
 
     override fun searchDebugLevels(name: String?, limit: Int, offset: Int): List<DebugLevel> {
-        val pageable = PageRequest.of(offset / limit, limit, Sort.by("developerName").ascending())
         val orgId = currentOrgId()
         if (!name.isNullOrBlank()) getAllDebugLevels(name, 200, 0) else if (debugLevelRepository.countByOrgId(orgId) == 0L) getAllDebugLevels(null, 200, 0)
-        return if (name.isNullOrBlank()) debugLevelRepository.findAllByOrgId(orgId, pageable) else debugLevelRepository.findByOrgIdAndDeveloperNameContainingIgnoreCaseOrMasterLabelContainingIgnoreCase(orgId, name, pageable)
+        return pagedSearch(
+            orgId, name, limit, offset, "developerName",
+            debugLevelRepository::findAllByOrgId,
+            debugLevelRepository::findByOrgIdAndDeveloperNameContainingIgnoreCaseOrMasterLabelContainingIgnoreCase
+        )
     }
 
     override fun searchReports(name: String?, limit: Int, offset: Int): List<Report> {
-        val pageable = PageRequest.of(offset / limit, limit, Sort.by("name").ascending())
         val orgId = currentOrgId()
         if (!name.isNullOrBlank()) {
             val dtos = getAllReports(name, 200, 0)
@@ -307,7 +323,11 @@ class SalesforceMetadataService(
             val dtos = getAllReports(null, 200, 0)
             syncReportsToDatabase(dtos)
         }
-        return if (name.isNullOrBlank()) reportRepository.findAllByOrgId(orgId, pageable) else reportRepository.findByOrgIdAndNameContainingIgnoreCaseOrDeveloperNameContainingIgnoreCase(orgId, name, pageable)
+        return pagedSearch(
+            orgId, name, limit, offset, "name",
+            reportRepository::findAllByOrgId,
+            reportRepository::findByOrgIdAndNameContainingIgnoreCaseOrDeveloperNameContainingIgnoreCase
+        )
     }
 
     // --- Detail & Related ---
@@ -346,132 +366,113 @@ class SalesforceMetadataService(
         }
     }
 
+    private fun <D> syncEach(
+        entityType: String,
+        dtos: List<D>,
+        idOf: (D) -> String,
+        persist: (orgId: String, dto: D) -> Unit
+    ) {
+        val orgId = currentOrgId()
+        dtos.distinctBy(idOf).forEach { dto ->
+            try {
+                transactionTemplate.executeWithoutResult { persist(orgId, dto) }
+            } catch (e: Exception) {
+                logger.error("Failed to sync $entityType ${idOf(dto)}: ${e.message}", e)
+            }
+        }
+    }
+
     // --- Sync Methods ---
     override fun syncDebugLevelsToDatabase(dtos: List<DebugLevelDto>) {
-        val orgId = currentOrgId()
-        dtos.distinctBy { it.id }.forEach { dto ->
-            try {
-                transactionTemplate.executeWithoutResult {
-                    acquireLock("listing:DebugLevel:$orgId:${dto.id}")
-                    val entity = debugLevelRepository.findByOrgIdAndSfdcId(orgId, dto.id).orElse(DebugLevel(orgId = orgId, sfdcId = dto.id, developerName = dto.developerName, masterLabel = dto.masterLabel, apexCode = dto.apexCode, apexProfiling = dto.apexProfiling, callout = dto.callout, database = dto.database, system = dto.system, validation = dto.validation, visualforce = dto.visualforce, workflow = dto.workflow))
-                    debugLevelRepository.save(entity.copy(developerName = dto.developerName, masterLabel = dto.masterLabel, apexCode = dto.apexCode, apexProfiling = dto.apexProfiling, callout = dto.callout, database = dto.database, system = dto.system, validation = dto.validation, visualforce = dto.visualforce, workflow = dto.workflow))
-                }
-            } catch (e: Exception) {
-                logger.error("Failed to sync DebugLevel ${dto.id}: ${e.message}", e)
-            }
+        syncEach("DebugLevel", dtos, { it.id }) { orgId, dto ->
+            acquireLock("listing:DebugLevel:$orgId:${dto.id}")
+            val entity = debugLevelRepository.findByOrgIdAndSfdcId(orgId, dto.id).orElse(DebugLevel(orgId = orgId, sfdcId = dto.id, developerName = dto.developerName, masterLabel = dto.masterLabel, apexCode = dto.apexCode, apexProfiling = dto.apexProfiling, callout = dto.callout, database = dto.database, system = dto.system, validation = dto.validation, visualforce = dto.visualforce, workflow = dto.workflow))
+            debugLevelRepository.save(entity.copy(developerName = dto.developerName, masterLabel = dto.masterLabel, apexCode = dto.apexCode, apexProfiling = dto.apexProfiling, callout = dto.callout, database = dto.database, system = dto.system, validation = dto.validation, visualforce = dto.visualforce, workflow = dto.workflow))
         }
     }
 
     override fun syncClassesToDatabase(dtos: List<ApexClassDto>) {
-        val orgId = currentOrgId()
-        dtos.distinctBy { it.id }.forEach { dto ->
-            try {
-                transactionTemplate.executeWithoutResult {
-                    syncMetadataBody(
-                        entityType = "ApexClass",
-                        sfdcId = dto.id,
-                        apiName = dto.name,
-                        orgId = orgId,
-                        body = dto.body,
-                        apiVersion = dto.apiVersion,
-                        lastModifiedDate = dto.lastModifiedDate,
-                        lastModifiedByName = dto.lastModifiedBy?.name,
-                        source = "sync"
-                    )
-                    acquireLock("listing:ApexClass:$orgId:${dto.id}")
-                    val entity = classRepository.findByOrgIdAndSfdcId(orgId, dto.id).orElse(ApexClass(orgId = orgId, sfdcId = dto.id, name = dto.name, apiVersion = dto.apiVersion, status = dto.status, lengthWithoutComments = dto.lengthWithoutComments, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, numLinesCovered = dto.coverage?.numLinesCovered, numLinesUncovered = dto.coverage?.numLinesUncovered))
-                    classRepository.save(entity.copy(name = dto.name, apiVersion = dto.apiVersion, status = dto.status, lengthWithoutComments = dto.lengthWithoutComments, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, numLinesCovered = dto.coverage?.numLinesCovered, numLinesUncovered = dto.coverage?.numLinesUncovered))
-                }
-            } catch (e: Exception) {
-                logger.error("Failed to sync ApexClass ${dto.id}: ${e.message}", e)
-            }
+        syncEach("ApexClass", dtos, { it.id }) { orgId, dto ->
+            syncMetadataBody(
+                entityType = "ApexClass",
+                sfdcId = dto.id,
+                apiName = dto.name,
+                orgId = orgId,
+                body = dto.body,
+                apiVersion = dto.apiVersion,
+                lastModifiedDate = dto.lastModifiedDate,
+                lastModifiedByName = dto.lastModifiedBy?.name,
+                source = "sync"
+            )
+            acquireLock("listing:ApexClass:$orgId:${dto.id}")
+            val entity = classRepository.findByOrgIdAndSfdcId(orgId, dto.id).orElse(ApexClass(orgId = orgId, sfdcId = dto.id, name = dto.name, apiVersion = dto.apiVersion, status = dto.status, lengthWithoutComments = dto.lengthWithoutComments, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, numLinesCovered = dto.coverage?.numLinesCovered, numLinesUncovered = dto.coverage?.numLinesUncovered))
+            classRepository.save(entity.copy(name = dto.name, apiVersion = dto.apiVersion, status = dto.status, lengthWithoutComments = dto.lengthWithoutComments, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, numLinesCovered = dto.coverage?.numLinesCovered, numLinesUncovered = dto.coverage?.numLinesUncovered))
         }
     }
 
     override fun syncTriggersToDatabase(dtos: List<ApexTriggerDto>) {
-        val orgId = currentOrgId()
-        dtos.distinctBy { it.id }.forEach { dto ->
-            try {
-                transactionTemplate.executeWithoutResult {
-                    syncMetadataBody(
-                        entityType = "ApexTrigger",
-                        sfdcId = dto.id,
-                        apiName = dto.name,
-                        orgId = orgId,
-                        body = dto.body,
-                        apiVersion = dto.apiVersion,
-                        lastModifiedDate = dto.lastModifiedDate,
-                        lastModifiedByName = dto.lastModifiedBy?.name,
-                        source = "sync"
-                    )
-                    acquireLock("listing:ApexTrigger:$orgId:${dto.id}")
-                    val entity = triggerRepository.findByOrgIdAndSfdcId(orgId, dto.id).orElse(ApexTrigger(orgId = orgId, sfdcId = dto.id, name = dto.name, sobject = dto.tableEnumOrId, apiVersion = dto.apiVersion, status = dto.status, usageBeforeInsert = dto.usageBeforeInsert, usageBeforeUpdate = dto.usageBeforeUpdate, usageBeforeDelete = dto.usageBeforeDelete, usageAfterInsert = dto.usageAfterInsert, usageAfterUpdate = dto.usageAfterUpdate, usageAfterDelete = dto.usageAfterDelete, usageAfterUndelete = dto.usageAfterUndelete, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, numLinesCovered = dto.coverage?.numLinesCovered, numLinesUncovered = dto.coverage?.numLinesUncovered))
-                    triggerRepository.save(entity.copy(name = dto.name, sobject = dto.tableEnumOrId, apiVersion = dto.apiVersion, status = dto.status, usageBeforeInsert = dto.usageBeforeInsert, usageBeforeUpdate = dto.usageBeforeUpdate, usageBeforeDelete = dto.usageBeforeDelete, usageAfterInsert = dto.usageAfterInsert, usageAfterUpdate = dto.usageAfterUpdate, usageAfterDelete = dto.usageAfterDelete, usageAfterUndelete = dto.usageAfterUndelete, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, numLinesCovered = dto.coverage?.numLinesCovered, numLinesUncovered = dto.coverage?.numLinesUncovered))
-                }
-            } catch (e: Exception) {
-                logger.error("Failed to sync ApexTrigger ${dto.id}: ${e.message}", e)
-            }
+        syncEach("ApexTrigger", dtos, { it.id }) { orgId, dto ->
+            syncMetadataBody(
+                entityType = "ApexTrigger",
+                sfdcId = dto.id,
+                apiName = dto.name,
+                orgId = orgId,
+                body = dto.body,
+                apiVersion = dto.apiVersion,
+                lastModifiedDate = dto.lastModifiedDate,
+                lastModifiedByName = dto.lastModifiedBy?.name,
+                source = "sync"
+            )
+            acquireLock("listing:ApexTrigger:$orgId:${dto.id}")
+            val entity = triggerRepository.findByOrgIdAndSfdcId(orgId, dto.id).orElse(ApexTrigger(orgId = orgId, sfdcId = dto.id, name = dto.name, sobject = dto.tableEnumOrId, apiVersion = dto.apiVersion, status = dto.status, usageBeforeInsert = dto.usageBeforeInsert, usageBeforeUpdate = dto.usageBeforeUpdate, usageBeforeDelete = dto.usageBeforeDelete, usageAfterInsert = dto.usageAfterInsert, usageAfterUpdate = dto.usageAfterUpdate, usageAfterDelete = dto.usageAfterDelete, usageAfterUndelete = dto.usageAfterUndelete, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, numLinesCovered = dto.coverage?.numLinesCovered, numLinesUncovered = dto.coverage?.numLinesUncovered))
+            triggerRepository.save(entity.copy(name = dto.name, sobject = dto.tableEnumOrId, apiVersion = dto.apiVersion, status = dto.status, usageBeforeInsert = dto.usageBeforeInsert, usageBeforeUpdate = dto.usageBeforeUpdate, usageBeforeDelete = dto.usageBeforeDelete, usageAfterInsert = dto.usageAfterInsert, usageAfterUpdate = dto.usageAfterUpdate, usageAfterDelete = dto.usageAfterDelete, usageAfterUndelete = dto.usageAfterUndelete, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, numLinesCovered = dto.coverage?.numLinesCovered, numLinesUncovered = dto.coverage?.numLinesUncovered))
         }
     }
 
     override fun syncApexPagesToDatabase(dtos: List<ApexPageDto>) {
-        val orgId = currentOrgId()
-        dtos.distinctBy { it.id }.forEach { dto ->
-            try {
-                transactionTemplate.executeWithoutResult {
-                    syncMetadataBody(
-                        entityType = "ApexPage",
-                        sfdcId = dto.id,
-                        apiName = dto.name,
-                        orgId = orgId,
-                        body = dto.markup,
-                        apiVersion = dto.apiVersion,
-                        lastModifiedDate = dto.lastModifiedDate,
-                        lastModifiedByName = dto.lastModifiedBy?.name,
-                        source = "sync"
-                    )
-                    acquireLock("listing:ApexPage:$orgId:${dto.id}")
-                    val entity = apexPageRepository.findByOrgIdAndSfdcId(orgId, dto.id).orElse(
-                        ApexPage(
-                            orgId = orgId,
-                            sfdcId = dto.id,
-                            name = dto.name,
-                            apiVersion = dto.apiVersion,
-                            lastModifiedDate = dto.lastModifiedDate,
-                            lastModifiedByName = dto.lastModifiedBy?.name,
-                            createdDate = dto.createdDate,
-                            createdByName = dto.createdBy?.name
-                        )
-                    )
-                    apexPageRepository.save(
-                        entity.copy(
-                            name = dto.name,
-                            apiVersion = dto.apiVersion,
-                            lastModifiedDate = dto.lastModifiedDate,
-                            lastModifiedByName = dto.lastModifiedBy?.name,
-                            createdDate = dto.createdDate,
-                            createdByName = dto.createdBy?.name
-                        )
-                    )
-                }
-            } catch (e: Exception) {
-                logger.error("Failed to sync ApexPage ${dto.id}: ${e.message}", e)
-            }
+        syncEach("ApexPage", dtos, { it.id }) { orgId, dto ->
+            syncMetadataBody(
+                entityType = "ApexPage",
+                sfdcId = dto.id,
+                apiName = dto.name,
+                orgId = orgId,
+                body = dto.markup,
+                apiVersion = dto.apiVersion,
+                lastModifiedDate = dto.lastModifiedDate,
+                lastModifiedByName = dto.lastModifiedBy?.name,
+                source = "sync"
+            )
+            acquireLock("listing:ApexPage:$orgId:${dto.id}")
+            val entity = apexPageRepository.findByOrgIdAndSfdcId(orgId, dto.id).orElse(
+                ApexPage(
+                    orgId = orgId,
+                    sfdcId = dto.id,
+                    name = dto.name,
+                    apiVersion = dto.apiVersion,
+                    lastModifiedDate = dto.lastModifiedDate,
+                    lastModifiedByName = dto.lastModifiedBy?.name,
+                    createdDate = dto.createdDate,
+                    createdByName = dto.createdBy?.name
+                )
+            )
+            apexPageRepository.save(
+                entity.copy(
+                    name = dto.name,
+                    apiVersion = dto.apiVersion,
+                    lastModifiedDate = dto.lastModifiedDate,
+                    lastModifiedByName = dto.lastModifiedBy?.name,
+                    createdDate = dto.createdDate,
+                    createdByName = dto.createdBy?.name
+                )
+            )
         }
     }
 
     override fun syncReportsToDatabase(dtos: List<ReportDto>) {
-        val orgId = currentOrgId()
-        dtos.distinctBy { it.id }.forEach { dto ->
-            try {
-                transactionTemplate.executeWithoutResult {
-                    acquireLock("listing:Report:$orgId:${dto.id}")
-                    val entity = reportRepository.findByOrgIdAndSfdcId(orgId, dto.id).orElse(Report(orgId = orgId, sfdcId = dto.id, name = dto.name, developerName = dto.developerName, folderName = dto.folderName, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name))
-                    reportRepository.save(entity.copy(name = dto.name, developerName = dto.developerName, folderName = dto.folderName, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name))
-                }
-            } catch (e: Exception) {
-                logger.error("Failed to sync Report ${dto.id}: ${e.message}", e)
-            }
+        syncEach("Report", dtos, { it.id }) { orgId, dto ->
+            acquireLock("listing:Report:$orgId:${dto.id}")
+            val entity = reportRepository.findByOrgIdAndSfdcId(orgId, dto.id).orElse(Report(orgId = orgId, sfdcId = dto.id, name = dto.name, developerName = dto.developerName, folderName = dto.folderName, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name))
+            reportRepository.save(entity.copy(name = dto.name, developerName = dto.developerName, folderName = dto.folderName, createdDate = dto.createdDate, createdByName = dto.createdBy?.name, lastModifiedDate = dto.lastModifiedDate, lastModifiedByName = dto.lastModifiedBy?.name))
         }
     }
 
