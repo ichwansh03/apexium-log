@@ -6,7 +6,6 @@ import com.observability.sfdc.domain.Report
 import com.observability.sfdc.dto.ApexClassDto
 import com.observability.sfdc.dto.ApexPageDto
 import com.observability.sfdc.dto.ApexTriggerDto
-import com.observability.sfdc.dto.DebugLevelDto
 import com.observability.sfdc.dto.MetadataDetailDto
 import com.observability.sfdc.dto.MetadataDiffDto
 import com.observability.sfdc.dto.MetadataHistoryDto
@@ -17,7 +16,6 @@ import com.observability.sfdc.dto.ReportSoqlDto
 import com.observability.sfdc.service.ApexClassMetadataService
 import com.observability.sfdc.service.ApexPageMetadataService
 import com.observability.sfdc.service.ApexTriggerMetadataService
-import com.observability.sfdc.service.DebugLevelMetadataService
 import com.observability.sfdc.service.MetadataDetailService
 import com.observability.sfdc.service.MetadataHistoryService
 import com.observability.sfdc.service.ReportMetadataService
@@ -31,12 +29,11 @@ import org.springframework.web.bind.annotation.*
 @RestController
 @RequestMapping("/api/sfdc/metadata")
 @Validated
-@Tag(name = "Salesforce Metadata", description = "Endpoints for retrieving Salesforce metadata information (Classes, Triggers, Debug Levels)")
+@Tag(name = "Salesforce Metadata", description = "Endpoints for retrieving Salesforce metadata information (Classes, Triggers, Reports)")
 class SalesforceMetadataController(
     private val apexClassMetadataService: ApexClassMetadataService,
     private val apexTriggerMetadataService: ApexTriggerMetadataService,
     private val apexPageMetadataService: ApexPageMetadataService,
-    private val debugLevelMetadataService: DebugLevelMetadataService,
     private val reportMetadataService: ReportMetadataService,
     private val metadataDetailService: MetadataDetailService,
     private val metadataHistoryService: MetadataHistoryService,
@@ -89,27 +86,6 @@ class SalesforceMetadataController(
         }
         return diff
             ?: throw com.observability.sfdc.exception.ResourceNotFoundException("Diff not available", "MetadataDiff", "$type/$id")
-    }
-
-    @GetMapping("/debug-levels")
-    @Operation(summary = "Get Debug Levels from Salesforce", description = "Retrieves all available debug configurations directly from Salesforce.")
-    fun getDebugLevels(
-        @RequestParam(defaultValue = "10") size: Int,
-        @RequestParam(defaultValue = "0") page: Int
-    ): List<DebugLevelDto> {
-        val offset = page * size
-        return debugLevelMetadataService.getAllDebugLevels(limit = size, offset = offset)
-    }
-
-    @GetMapping("/debug-levels/db")
-    @Operation(summary = "Search Debug Levels in Database", description = "Searches for debug levels stored in the local database.")
-    fun searchDebugLevels(
-        @RequestParam(required = false) name: String?,
-        @RequestParam(defaultValue = "10") size: Int,
-        @RequestParam(defaultValue = "0") page: Int
-    ): List<com.observability.sfdc.domain.DebugLevel> {
-        val offset = page * size
-        return debugLevelMetadataService.searchDebugLevels(name, size, offset)
     }
 
     @GetMapping("/classes")
