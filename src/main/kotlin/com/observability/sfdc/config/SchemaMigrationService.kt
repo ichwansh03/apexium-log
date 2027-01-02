@@ -17,7 +17,6 @@ class SchemaMigrationService(
         "apex_classes",
         "apex_triggers",
         "apex_pages",
-        "debug_levels",
         "reports",
         "users",
         "logs"
@@ -29,6 +28,13 @@ class SchemaMigrationService(
             migrateTable(table)
         }
         migrateMetadataRevisionUnique()
+        dropDebugLevelsTable()
+    }
+
+    private fun dropDebugLevelsTable() {
+        if (!tableExists("debug_levels")) return
+        jdbcTemplate.execute("DROP TABLE \"debug_levels\"")
+        logger.info("Dropped obsolete debug_levels table")
     }
 
     private fun migrateMetadataRevisionUnique() {

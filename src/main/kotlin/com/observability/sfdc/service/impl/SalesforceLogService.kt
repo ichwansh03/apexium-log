@@ -4,7 +4,6 @@ import com.observability.sfdc.dto.*
 import com.observability.sfdc.exception.ResourceNotFoundException
 import com.observability.sfdc.exception.SalesforceApiException
 import com.observability.sfdc.exception.ValidationException
-import com.observability.sfdc.repository.DebugLevelRepository
 import com.observability.sfdc.repository.LogRepository
 import com.observability.sfdc.service.ApexLogService
 import com.observability.sfdc.service.impl.OrgContextService
@@ -26,7 +25,6 @@ import java.time.format.DateTimeFormatter
 @Service
 class SalesforceLogService(
     authService: SalesforceAuthService,
-    private val debugLevelRepository: DebugLevelRepository,
     private val logRepository: LogRepository,
     private val minioService: MinioService,
     private val orgContextService: OrgContextService,
@@ -117,16 +115,24 @@ class SalesforceLogService(
         return minioService.getDownloadStream(logId)
     }
 
-    override fun createTraceFlag(frontendRequest: FrontendTraceFlagRequest): SalesforceCreateResponse? {
-        // Resolve DebugLevel ID
-        val orgId = currentOrgId()
-        val debugLevels = debugLevelRepository.findAll().filter { it.orgId == orgId }
-        val debugLevel = debugLevels.find { it.developerName == frontendRequest.debugLevelName || it.masterLabel == frontendRequest.debugLevelName }
+    private fun resolveDebugLevelId(name: String): String {
+        val escapedName = name.replace("'", "\\'")
+        val query = "SELECT Id FROM DebugLevel WHERE DeveloperName = '$escapedName' OR MasterLabel = '$escapedName' LIMIT 1"
+        val records = querySalesforce(
+            "resolving DebugLevel '$name'",
+            query,
+            object : ParameterizedTypeReference<SalesforceQueryResult<DebugLevelDto>>() {}
+        )
+        return records.firstOrNull()?.id
             ?: throw ResourceNotFoundException(
-                "DebugLevel '${frontendRequest.debugLevelName}' not found. Please sync metadata first.",
+                "DebugLevel '$name' not found in Salesforce",
                 "DebugLevel",
-                frontendRequest.debugLevelName
+                name
             )
+    }
+
+    override fun createTraceFlag(frontendRequest: FrontendTraceFlagRequest): SalesforceCreateResponse? {
+        val debugLevelId = resolveDebugLevelId(frontendRequest.debugLevelName)
 
         val now = ZonedDateTime.now(ZoneId.of("UTC"))
         val startDate = now.format(sfdcFormatter)
@@ -143,7 +149,7 @@ class SalesforceLogService(
 
         val sfdcRequest = TraceFlagRequest(
             tracedEntityId = frontendRequest.tracedEntityId,
-            debugLevelId = debugLevel.sfdcId,
+            debugLevelId = debugLevelId,
             logType = logType,
             startDate = startDate,
             expirationDate = expirationDate

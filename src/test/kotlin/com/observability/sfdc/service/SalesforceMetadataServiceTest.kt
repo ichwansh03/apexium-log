@@ -5,7 +5,6 @@ import com.observability.sfdc.dto.ApexCodeCoverageDto
 import com.observability.sfdc.dto.ApexTriggerDto
 import com.observability.sfdc.repository.ApexClassRepository
 import com.observability.sfdc.repository.ApexTriggerRepository
-import com.observability.sfdc.repository.DebugLevelRepository
 import com.observability.sfdc.service.impl.OrgContextService
 import com.observability.sfdc.service.impl.SalesforceAuthService
 import com.observability.sfdc.service.impl.SalesforceMetadataService
@@ -25,7 +24,6 @@ class SalesforceMetadataServiceTest {
     private lateinit var authService: SalesforceAuthService
     private lateinit var classRepository: ApexClassRepository
     private lateinit var triggerRepository: ApexTriggerRepository
-    private lateinit var debugLevelRepository: DebugLevelRepository
     private lateinit var orgContextService: OrgContextService
     private lateinit var service: SalesforceMetadataService
 
@@ -38,7 +36,6 @@ class SalesforceMetadataServiceTest {
         authService = mock(SalesforceAuthService::class.java)
         classRepository = mock(ApexClassRepository::class.java)
         triggerRepository = mock(ApexTriggerRepository::class.java)
-        debugLevelRepository = mock(DebugLevelRepository::class.java)
         orgContextService = mock(OrgContextService::class.java)
         `when`(orgContextService.getActiveOrgId()).thenReturn("00D000000000001")
         //service = spy(SalesforceMetadataService(authService, classRepository, triggerRepository, debugLevelRepository, metadataHistoryRepository, reportRepository, reportToSoqlConverter, minioService, orgContextService, "v60.0"))

@@ -3,7 +3,6 @@ package com.observability.sfdc.service.impl
 import com.observability.sfdc.domain.ApexClass
 import com.observability.sfdc.domain.ApexPage
 import com.observability.sfdc.domain.ApexTrigger
-import com.observability.sfdc.domain.DebugLevel
 import com.observability.sfdc.domain.Report
 import com.observability.sfdc.dto.*
 import com.observability.sfdc.exception.ResourceNotFoundException
@@ -11,12 +10,10 @@ import com.observability.sfdc.exception.ValidationException
 import com.observability.sfdc.repository.ApexClassRepository
 import com.observability.sfdc.repository.ApexPageRepository
 import com.observability.sfdc.repository.ApexTriggerRepository
-import com.observability.sfdc.repository.DebugLevelRepository
 import com.observability.sfdc.repository.ReportRepository
 import com.observability.sfdc.service.ApexClassMetadataService
 import com.observability.sfdc.service.ApexPageMetadataService
 import com.observability.sfdc.service.ApexTriggerMetadataService
-import com.observability.sfdc.service.DebugLevelMetadataService
 import com.observability.sfdc.service.MetadataCaptureService
 import com.observability.sfdc.service.MetadataDetailService
 import com.observability.sfdc.service.impl.OrgContextService
@@ -46,7 +43,6 @@ class SalesforceMetadataService(
     private val classRepository: ApexClassRepository,
     private val triggerRepository: ApexTriggerRepository,
     private val apexPageRepository: ApexPageRepository,
-    private val debugLevelRepository: DebugLevelRepository,
     private val metadataRevisionStore: MetadataRevisionStore,
     private val reportRepository: ReportRepository,
     private val reportToSoqlConverter: ReportToSoqlConverter,
@@ -55,7 +51,7 @@ class SalesforceMetadataService(
     transactionManager: PlatformTransactionManager,
     private val jdbcTemplate: JdbcTemplate,
     @Value($$"${salesforce.api-version}") apiVersion: String
-    ) : SalesforceBaseService(authService, apiVersion), ApexClassMetadataService, ApexTriggerMetadataService, ApexPageMetadataService, DebugLevelMetadataService, ReportMetadataService, MetadataDetailService, MetadataCaptureService {
+    ) : SalesforceBaseService(authService, apiVersion), ApexClassMetadataService, ApexTriggerMetadataService, ApexPageMetadataService, ReportMetadataService, MetadataDetailService, MetadataCaptureService {
 
     private val salesforceIdPattern = Regex("^[a-zA-Z0-9]{15}(?:[a-zA-Z0-9]{3})?$")
     private val sfdcDateFormatter = DateTimeFormatter.ISO_OFFSET_DATE_TIME
@@ -134,24 +130,6 @@ class SalesforceMetadataService(
             val response = restTemplate.exchange(uri, HttpMethod.GET, entity, object : ParameterizedTypeReference<SalesforceQueryResult<Map<String, Any>>>() {})
             response.body?.totalSize ?: 0
         }
-    }
-
-    @Cacheable(
-        value = ["sf_metadata"],
-        key = "@orgContextService.getActiveOrgId() + ':debug_levels:' + (#name ?: 'all') + ':' + #limit + ':' + #offset",
-        unless = "#result == null"
-    )
-    override fun getAllDebugLevels(name: String?, limit: Int, offset: Int): List<DebugLevelDto> {
-        var query = "SELECT Id, DeveloperName, MasterLabel, ApexCode, ApexProfiling, Callout, Database, System, Validation, Visualforce, Workflow FROM DebugLevel "
-        if (!name.isNullOrBlank()) {
-            val escapedName = name.replace("'", "\\'")
-            query += "WHERE DeveloperName LIKE '%$escapedName%' OR MasterLabel LIKE '%$escapedName%' "
-        }
-        query += "LIMIT $limit OFFSET $offset"
-        
-        val records = querySalesforce("querying DebugLevels", query, object : ParameterizedTypeReference<SalesforceQueryResult<DebugLevelDto>>() {})
-        if (records.isNotEmpty()) syncDebugLevelsToDatabase(records)
-        return records
     }
 
     override fun fetchApexClassesFromSalesforce(name: String?, limit: Int, offset: Int): List<ApexClassDto> {
@@ -304,16 +282,6 @@ class SalesforceMetadataService(
             apexPageRepository::findByOrgIdAndNameContainingIgnoreCase
         )
 
-    override fun searchDebugLevels(name: String?, limit: Int, offset: Int): List<DebugLevel> {
-        val orgId = currentOrgId()
-        if (!name.isNullOrBlank()) getAllDebugLevels(name, 200, 0) else if (debugLevelRepository.countByOrgId(orgId) == 0L) getAllDebugLevels(null, 200, 0)
-        return pagedSearch(
-            orgId, name, limit, offset, "developerName",
-            debugLevelRepository::findAllByOrgId,
-            debugLevelRepository::findByOrgIdAndDeveloperNameContainingIgnoreCaseOrMasterLabelContainingIgnoreCase
-        )
-    }
-
     override fun searchReports(name: String?, limit: Int, offset: Int): List<Report> {
         val orgId = currentOrgId()
         if (!name.isNullOrBlank()) {
@@ -383,14 +351,6 @@ class SalesforceMetadataService(
     }
 
     // --- Sync Methods ---
-    override fun syncDebugLevelsToDatabase(dtos: List<DebugLevelDto>) {
-        syncEach("DebugLevel", dtos, { it.id }) { orgId, dto ->
-            acquireLock("listing:DebugLevel:$orgId:${dto.id}")
-            val entity = debugLevelRepository.findByOrgIdAndSfdcId(orgId, dto.id).orElse(DebugLevel(orgId = orgId, sfdcId = dto.id, developerName = dto.developerName, masterLabel = dto.masterLabel, apexCode = dto.apexCode, apexProfiling = dto.apexProfiling, callout = dto.callout, database = dto.database, system = dto.system, validation = dto.validation, visualforce = dto.visualforce, workflow = dto.workflow))
-            debugLevelRepository.save(entity.copy(developerName = dto.developerName, masterLabel = dto.masterLabel, apexCode = dto.apexCode, apexProfiling = dto.apexProfiling, callout = dto.callout, database = dto.database, system = dto.system, validation = dto.validation, visualforce = dto.visualforce, workflow = dto.workflow))
-        }
-    }
-
     override fun syncClassesToDatabase(dtos: List<ApexClassDto>) {
         syncEach("ApexClass", dtos, { it.id }) { orgId, dto ->
             syncMetadataBody(

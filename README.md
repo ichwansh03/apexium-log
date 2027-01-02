@@ -59,7 +59,7 @@ graph TD
 
 1.  **Salesforce (Source)**: Source of ApexLogs, ApexClass, ApexTrigger, TraceFlag, and DebugLevel metadata. Accessed via REST and Tooling APIs.
 2.  **Kotlin Backend (Spring Boot)**: Polls Salesforce periodically for new logs and metadata changes. Stores processed data in PostgreSQL and MinIO. Exposes REST APIs for the frontend.
-3.  **PostgreSQL**: Stores log metadata, Apex class/trigger info, code coverage, metadata history timeline (who changed, when), trace jobs, and debug levels.
+3.  **PostgreSQL**: Stores log metadata, Apex class/trigger info, code coverage, metadata history timeline (who changed, when), and trace jobs.
 4.  **MinIO**: Stores full debug log body files and Apex class/trigger body snapshots (current + historical) for long-term retention and diff comparison.
 5.  **Redis**: Caching layer for Salesforce access tokens and metadata queries.
 6.  **React Frontend**: TypeScript-based dashboard for viewing logs, managing traces, comparing metadata, and monitoring coverage.
